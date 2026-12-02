@@ -1,0 +1,598 @@
+// 同步 moejs 热路径。只写最后一条 user/tool 的内容，可选缓存断点另行处理。
+import { planImages, isImagePlaceholder, isToolOutputItem, omitDuplicates, replaceHistoryImages } from "./squeeze.images.js";
+import { historyTrim } from "./squeeze.history.js";
+
+const TRUNC_SUFFIX = "\n...[truncated]";
+const ANCHOR = 48;
+const NL = String.fromCharCode(10);
+const PER_ANCHOR = 4;
+const MAX_HISTORY_MESSAGES = 1024;
+const MAX_HISTORY_FIELDS = 4096;
+const MAX_DIFF_WORK = 256 * 1024;
+// 超过 MAX_DIFF_WORK 的结果每端只比这么多字符；两端合计仍不超过 MAX_DIFF_WORK。
+const LARGE_WINDOW = MAX_DIFF_WORK / 2;
+// 多段差异：每个 hunk 两侧保留的上下文行。
+const HUNK_CTX = 8;
+// 可省略行少于这个值时不值得引入标记。
+const MIN_OMIT_LINES = 8;
+// 多段差异每侧行数上限，保护 moejs 时间。
+const HUGE_LINES = 20000;
+// smartTrim：从中段额外保留的诊断行上限。
+const MAX_DIAG = 24;
+const DIAG_RE = /\b(error|exception|fatal|panic|warn(?:ing)?|fail(?:ed|ure)?|denied|refused|traceback|stack trace|timeout)\b/i;
+// 回退候选：最近保留的完整工具字段数、每次请求最多尝试的多段差异次数。
+const MAX_FULL = 16;
+const MAX_HUNK_TRIES = 6;
+// 多段差异标记（重建时识别）：[…<出处> 第 a–b 行未变，已省略 N 行]
+const HUNK_MARK = /^\[…[^\n]*第 (\d+)–(\d+) 行未变，已省略 \d+ 行\]\n$/;
+// 工具正文里若已有一行恰好形如本插件的省略/重复标记，任何我们插入的标记都会与它混淆，
+// 无法再唯一重建。此时放弃 lossful 改写，原样保留（宁可省得少，也不产生歧义）。
+const RESERVED_MARKER_LINE = /^\[…[^\n]*已省略 \d+ 行\]\n?$/;
+function hasReservedMarkerLine(lines) {
+  for (const line of lines) if (RESERVED_MARKER_LINE.test(line)) return true;
+  return false;
+}
+
+function integer(value, fallback, min, max) {
+  return Number.isSafeInteger(value) && value >= min && value <= max ? value : fallback;
+}
+
+function signed(block) {
+  return block && (block.thought === true || block.thoughtSignature != null
+    || block.thought_signature != null || block.signature != null);
+}
+
+function writable(item, proto) {
+  if (!item || signed(item)) return false;
+  // Responses 的写入区：message 型 user，或任意工具输出条目。用共享 isToolOutputItem 同时覆盖
+  // function_call_output 与 custom_tool_call_output，避免两处类型判断漂移。
+  if (proto === "responses") return isToolOutputItem(item, proto)
+    || ((!item.type || item.type === "message") && item.role === "user");
+  return item.role === "user" || (proto === "chat" && item.role === "tool");
+}
+
+// 历史和本轮用同一规则枚举文本，保留签名块、错误与结构化元数据。
+function visitText(item, proto, steps, emit) {
+  if (--steps.left < 0 || !item || signed(item)) return;
+  if (proto === "gemini") {
+    if (!Array.isArray(item.parts) || item.parts.length > 256) return;
+    for (const p of item.parts) {
+      if (--steps.left < 0) return;
+      if (!p || signed(p)) continue;
+      if (typeof p.text === "string") emit(p, "text", false);
+      const fn = p.functionResponse || p.function_response;
+      const r = fn && fn.response;
+      if (!r || typeof r !== "object" || r.error != null) continue;
+      for (const key of ["output", "result", "content", "stdout"]) {
+        if (typeof r[key] === "string") emit(r, key, true);
+      }
+    }
+    return;
+  }
+  // 工具输出条目含 function_call_output 与 custom_tool_call_output 两种；文本都在 output 字段。
+  const output = proto === "responses" && isToolOutputItem(item, proto);
+  if (proto === "responses" && !output && item.type && item.type !== "message") return;
+  const tool = output || (proto === "chat" && item.role === "tool");
+  const key = output ? "output" : "content";
+  const content = item[key];
+  if (typeof content === "string") { emit(item, key, tool); return; }
+  if (!Array.isArray(content) || content.length > 256) return;
+  for (const b of content) {
+    if (--steps.left < 0) return;
+    if (!b || signed(b)) continue;
+    if (proto === "anthropic" && b.type === "tool_result") {
+      if (b.is_error === true) continue;
+      if (typeof b.content === "string") emit(b, "content", true);
+      else if (Array.isArray(b.content) && b.content.length <= 256) {
+        for (const p of b.content) {
+          if (--steps.left < 0) return;
+          if (p && !signed(p) && p.type === "text" && typeof p.text === "string") emit(p, "text", true);
+        }
+      }
+    } else if ((b.type === "text" || (proto === "responses" && (b.type === "input_text" || b.type === "output_text")))
+      && typeof b.text === "string") emit(b, "text", tool);
+  }
+}
+
+function exactKey(s) {
+  return s.length + ":" + s.slice(0, ANCHOR) + s.slice(-ANCHOR);
+}
+
+function remember(map, key, entry) {
+  const bucket = map.get(key);
+  if (!bucket) map.set(key, [entry]);
+  else if (bucket.length < PER_ANCHOR) bucket.push(entry);
+}
+
+function historyIndex(rows, proto, opts) {
+  const index = { exact: new Map(), heads: new Map(), tails: new Map(), full: [] };
+  let budget = opts.scanMax;
+  const steps = { left: MAX_HISTORY_FIELDS };
+  const first = Math.max(0, rows.length - 1 - MAX_HISTORY_MESSAGES);
+  for (let i = rows.length - 2; i >= first && budget > 0 && steps.left > 0; i--) {
+    let ordinal = 0;
+    visitText(rows[i], proto, steps, (obj, key, tool) => {
+      ordinal++;
+      const text = obj[key];
+      if (text.length < opts.dedupeMin || text.length > budget) return;
+      budget -= text.length;
+      const exact = exactKey(text);
+      const ref = "消息 " + (i + 1) + " 的文本 " + ordinal;
+      if (!index.exact.has(exact)) index.exact.set(exact, { text, ref });
+      if (!tool) return;
+      const cut = text.endsWith(TRUNC_SUFFIX) && text.length - TRUNC_SUFFIX.length >= 256;
+      if (!cut && !opts.toolDelta) return;
+      const visible = cut ? text.slice(0, -TRUNC_SUFFIX.length) : text;
+      const entry = { text: visible, ref, cut };
+      remember(index.heads, visible.slice(0, ANCHOR), entry);
+      if (!cut) {
+        remember(index.tails, visible.slice(-ANCHOR), entry);
+        // 最近保留的完整工具字段，供无锚点时的有界回退。历史由近及远遍历（i 递减，先遇最近），
+        // 故 unshift 前插后：队首是「最不新的保留项」，队尾始终是最新一条；回退从队尾往前取，
+        // 即最贴近当前结果的候选优先（nearby-first）。超限时用 shift() 丢掉刚前插的最旧一条，
+        // 稳定保留最近 MAX_FULL 条。注意不能用 unshift+pop：pop 会删掉队尾（最新），留下最旧的。
+        index.full.unshift(entry);
+        if (index.full.length > MAX_FULL) index.full.shift();
+      }
+    });
+  }
+  return index;
+}
+
+// 每次跳过一个相等块，只在第一个不相等的块二分，保留 moejs 时间给路由。
+function commonEdge(a, b, limit, fromEnd) {
+  let n = 0;
+  while (n < limit) {
+    const step = Math.min(1024, limit - n);
+    const matches = (width) => fromEnd
+      ? a.startsWith(b.slice(b.length - n - width, b.length - n), a.length - n - width)
+      : a.startsWith(b.slice(n, n + width), n);
+    if (matches(step)) { n += step; continue; }
+    let lo = 0, hi = step;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >>> 1;
+      if (matches(mid)) lo = mid;
+      else hi = mid;
+    }
+    return n + lo;
+  }
+  return n;
+}
+
+function splitsPair(text, pos) {
+  const left = text.charCodeAt(pos - 1), right = text.charCodeAt(pos);
+  return left >= 0xd800 && left <= 0xdbff && right >= 0xdc00 && right <= 0xdfff;
+}
+
+// 按换行切分并保留行尾 \n，最后一行可能没有换行。
+function splitLines(text) {
+  const out = [];
+  let i = 0;
+  for (let j = 0; j < text.length; j++) {
+    if (text.charCodeAt(j) === 10) { out.push(text.slice(i, j + 1)); i = j + 1; }
+  }
+  if (i < text.length) out.push(text.slice(i));
+  return out;
+}
+
+// 结构化文本（可被 JSON.parse 的对象/数组）：有损截断会破坏结构，不进入 lossful 模式。
+function looksStructured(text) {
+  const s = text.trimStart();
+  if (!s || (s[0] !== "{" && s[0] !== "[")) return false;
+  try { JSON.parse(s); return true; } catch (e) { return false; }
+}
+
+// 判断改写是否真的让线上字节变短。线上承载的是 JSON 字符串，不是原始 UTF-8：JSON.stringify 会
+// 转义 " \ 和控制字节（\n \t \r \b \f 记 2 字节，其余 0x00..0x1F 记 6 字节 \u00XX），未配对的
+// 高代理项也记 6 字节 \udXXX。所以必须比较「字符串在 JSON 里的实际 wire 字节」，否则原始 UTF-8
+// 变短（raw 31 < 32）时 wire 反而变长（34 -> 35，标记里的 \n 被转义成 2 字节）——短阈值纯
+// ASCII 上会被误导成变短，整包反而更大。
+// moejs hot path 没有 Buffer，Node 与 moejs 走同一段确定性计数：
+//   1) 精确统计 out 的 JSON 内容字节数（out 通常远小于原文：截断只剩头尾+标记）；
+//   2) 统计 text 的 JSON 字节数，一旦超过 out 的字节数就提前判定「更短」。
+// 关键：这里不真的 JSON.stringify 巨型原文，而是逐码元内联计算转义后的字节；text 的扫描以
+// out 的字节数为停止阈值，常见的「大幅缩短」情形下只需扫原文一小段。out 超过 1M 码元时保守判否。
+const BYTE_SCAN_LIMIT = 1 << 20;
+// 扫描 s 作为 JSON 字符串内容（不含首尾引号）时的 UTF-8 字节数；累计一旦超过 stop 立即返回 -1，
+// 否则返回精确值。转义规则与 JSON.stringify 逐条对应。
+function jsonStrBytes(s, stop) {
+  let n = 0;
+  const len = s.length;
+  for (let i = 0; i < len; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) {
+      if (c === 0x22 || c === 0x5c || c === 0x0a || c === 0x0d || c === 0x09 || c === 0x08 || c === 0x0c) n += 2; // \" \\ \n \r \t \b \f
+      else if (c < 0x20) n += 6; // \u00XX（含 0x00..0x07、0x0b、0x0e..0x1f）
+      else n += 1;
+    } else if (c < 0x800) {
+      n += 2;
+    } else if (c >= 0xd800 && c <= 0xdbff) {
+      const d = i + 1 < len ? s.charCodeAt(i + 1) : 0;
+      if (d >= 0xdc00 && d <= 0xdfff) { n += 4; i++; } // valid surrogate pair -> 4 bytes
+      else n += 6;                                     // lone high surrogate -> \udXXX (6)
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      n += 6; // 走到这里必是未配对低代理项（成对已在上面消费）-> well-formed JSON 记为 \udXXX (6)
+    } else {
+      n += 3; // 0x800..0xd7ff、0xe000..0xffff 普通 BMP -> 3 bytes
+    }
+    if (n > stop) return -1;
+  }
+  return n;
+}
+// true iff `small`'s JSON wire bytes are strictly fewer than `larger`'s. `small` is normally tiny (a
+// marker or a rewritten middle); `larger` is scanned only until it exceeds `small`'s size, so its length
+// never bounds the work — only `small`'s does.
+function wireShorter(small, larger) {
+  if (small.length > BYTE_SCAN_LIMIT) return false;
+  const sb = jsonStrBytes(small, Infinity);
+  if (sb < 0) return false; // defensive; Infinity stop never trips
+  return jsonStrBytes(larger, sb) < 0; // larger exceeds sb iff its wire bytes are greater than small's
+}
+// Kept for the dedupe / multiHunk / edge paths, which compare a whole rewritten string to the original.
+function byteSavings(out, text) { return wireShorter(out, text); }
+
+// 多段差异：在历史与当前工具结果之间做行级、单调匹配的公共子序列（线性近似）。
+// 输出对当前文本精确可逆：变更行原样保留；未变行只在「历史行号连续」时才合并成省略标记，
+// 历史位置出现间隙（删除/重排）就在间隙处拆分，因此删除也能逐字重建，绝不谎报连续区间。
+// 只在 UTF-8 字节真正变短时返回；单行文本、超大文本、过预算、匹配不足时返回 null。
+function multiHunk(text, prev, ref, opts, work) {
+  if (prev.length < 256 || text.length < 256) return null;
+  if (!prev.includes("\n") || !text.includes("\n")) return null;
+  if (text.length > MAX_DIFF_WORK || prev.length > MAX_DIFF_WORK) return null;
+  const aLen = prev.length, bLen = text.length;
+  if (work.hunkLeft <= 0) return null;
+  const a = splitLines(prev), b = splitLines(text);
+  // 结构性不合格（行数过少/过多）在计费之前就判掉：否则一条注定失败的超大结果会白白吃掉满额
+  // 共享预算，令同一请求里后面的干净结果无预算可用（被饿死）。
+  if (b.length < 6 || a.length < 2 || a.length > HUGE_LINES || b.length > HUGE_LINES) return null;
+  // 当前文本里若有一行看起来正是本插件的省略标记，插入的标记将无法与之区分、不能唯一重建：放弃。
+  if (hasReservedMarkerLine(b)) return null;
+  // 通过结构检查后再按全长占用共享预算（成败都计费，但只有进入真正比较的尝试才计费）。
+  work.hunkLeft -= aLen + bLen;
+  if (work.hunkLeft < 0) { work.hunkLeft = 0; return null; }
+  // 历史每行出现位置（每键上限 64，避免病态重复行放大）。
+  const pos = new Map();
+  for (let i = 0; i < a.length; i++) {
+    let arr = pos.get(a[i]);
+    if (!arr) { arr = []; pos.set(a[i], arr); }
+    if (arr.length < 64) arr.push(i);
+  }
+  const matchA = new Int32Array(b.length).fill(-1);
+  let nextA = 0, matched = 0;
+  for (let j = 0; j < b.length; j++) {
+    const cand = pos.get(b[j]);
+    if (!cand) continue;
+    let k = -1;
+    for (const idx of cand) { if (idx >= nextA) { k = idx; break; } }
+    if (k < 0) continue;
+    matchA[j] = k; nextA = k + 1; matched++;
+  }
+  if (matched < 2) return null;
+  // 未匹配的连续当前行 = 变更段；相邻变更段间若只隔少量匹配行则合并。
+  const hunks = [];
+  let j = 0;
+  while (j < b.length) {
+    if (matchA[j] !== -1) { j++; continue; }
+    let e = j; while (e < b.length && matchA[e] === -1) e++;
+    hunks.push([j, e]); j = e;
+  }
+  if (!hunks.length) return null;
+  const merged = [];
+  for (const h of hunks) {
+    const last = merged[merged.length - 1];
+    if (last && h[0] - last[1] <= 2 * HUNK_CTX) last[1] = h[1];
+    else merged.push([h[0], h[1]]);
+  }
+  let out = "", omitted = 0;
+  const emitEqual = (from, to) => {
+    const runLen = to - from;
+    const keepFront = Math.min(HUNK_CTX, Math.floor(runLen / 2));
+    const keepBack = Math.min(HUNK_CTX, runLen - keepFront);
+    for (let t = from; t < from + keepFront; t++) out += b[t];
+    // 被省略的中段按「历史行号连续」切段；间隙（删除）处断开，保证引用区间真实连续。
+    const omitStart = from + keepFront, omitEnd = to - keepBack;
+    let t = omitStart;
+    while (t < omitEnd) {
+      let e = t + 1;
+      while (e < omitEnd && matchA[e] === matchA[e - 1] + 1) e++;
+      const seg = b.slice(t, e).join("");
+      const marker = "[…" + ref + " 第 " + (matchA[t] + 1) + "–" + (matchA[e - 1] + 1)
+        + " 行未变，已省略 " + (e - t) + " 行]\n";
+      if (seg.length > marker.length + 8) { out += marker; omitted += e - t; }
+      else out += seg;                       // 省略反而更长时，保留原文
+      t = e;
+    }
+    for (let tt = to - keepBack; tt < to; tt++) out += b[tt];
+  };
+  let idx = 0;
+  for (const [s, e] of merged) {
+    if (s > idx) emitEqual(idx, s);
+    for (let t = s; t < e; t++) out += b[t];
+    idx = e;
+  }
+  if (idx < b.length) emitEqual(idx, b.length);
+  if (omitted < MIN_OMIT_LINES || !byteSavings(out, text)) return null;
+  return out;
+}
+
+function delta(text, index, opts, work) {
+  const hit = index.exact.get(exactKey(text));
+  if (hit && text.length <= work.exactLeft) {
+    work.exactLeft -= text.length;
+    if (hit.text === text) return "[与" + hit.ref + " 完全重复，已省略 " + text.length + " 字符]";
+  }
+  const heads = index.heads.get(text.slice(0, ANCHOR)) || [];
+  const tails = index.tails.get(text.slice(-ANCHOR)) || [];
+  const candidates = new Set(heads.concat(tails));
+  let best = null;
+  for (const entry of candidates) {
+    const prev = entry.text;
+    const size = Math.min(prev.length, text.length);
+    // 小结果照旧整段比较；超过 256Ki 的结果每端只读有限窗口，总工作量仍有界。
+    let headLimit, tailLimit, cost;
+    if (size > MAX_DIFF_WORK) {
+      const half = work.left >> 1;
+      headLimit = Math.min(size, LARGE_WINDOW, half);
+      tailLimit = entry.cut ? 0 : Math.min(size, LARGE_WINDOW, half);
+      cost = headLimit + tailLimit;
+      if (cost < 256) continue;
+    } else {
+      if (size > work.left) continue;
+      headLimit = size;
+      tailLimit = entry.cut ? 0 : size;
+      cost = size;
+    }
+    work.left -= cost;
+    let prefix = 0, suffix = 0;
+    if (entry.cut) {
+      const raw = commonEdge(text, prev, headLimit, false);
+      if (prev.length === size && raw === size) {
+        prefix = size;
+        if (splitsPair(text, prefix)) prefix--;
+      } else if (opts.toolDelta) {
+        prefix = raw ? text.lastIndexOf("\n", raw - 1) + 1 : 0;
+      }
+    } else if (opts.toolDelta) {
+      const raw = commonEdge(text, prev, headLimit, false);
+      prefix = raw ? text.lastIndexOf("\n", raw - 1) + 1 : 0;
+      suffix = commonEdge(text, prev, Math.min(size - prefix, tailLimit), true);
+      const a = text.length - suffix, b = prev.length - suffix;
+      if ((a > 0 && text[a - 1] !== "\n") || (b > 0 && prev[b - 1] !== "\n")) {
+        const next = text.indexOf("\n", a);
+        suffix = next < 0 ? 0 : text.length - next - 1;
+      }
+    }
+    const saved = prefix + suffix;
+    const min = entry.cut && prefix === prev.length ? 256 : Math.max(opts.dedupeMin, 256);
+    if (saved >= min && (!best || saved > best.saved)) best = { entry, prefix, suffix, saved };
+  }
+  let edge = null, edgeEntry = null;
+  if (best) {
+    const { entry, prefix, suffix } = best;
+    const head = prefix ? "[与前文重复的前 " + prefix + " 字符已省略，见" + entry.ref + "]\n" : "";
+    const tail = suffix ? "\n[与前文重复的末 " + suffix + " 字符已省略，见" + entry.ref + "]" : "";
+    edge = head + text.slice(prefix, text.length - suffix) + tail;
+    edgeEntry = entry;
+  }
+  // 首尾差异只覆盖连续锚点；两端都改、或候选没进 head/tail 前缀索引时它拿不到候选。
+  // 因此追加行级多段差异：(a) 先试完整历史候选（有边缘结果时优先它的来源）；
+  // (b) 仍无产出时，从最近保留的完整工具字段里做有上限的确定性回退，仅以整段相等校验选用。
+  if (opts.toolDelta) {
+    // 预检：明显无法产出多段差异的候选（单行、无换行、过小/过大）不应占用有限的尝试次数，
+    // 否则它们会耗尽 6 次共享配额，令后面的干净候选无机会产出。预检只用 O(1) 判定，不计入配额。
+    const tryFull = (c) => {
+      if (!c || c.cut || work.hunkTriesLeft <= 0) return null;
+      if (c.text.length < 256 || text.length < 256) return null;
+      if (c.text.indexOf(NL) < 0 || text.indexOf(NL) < 0) return null;
+      if (c.text.length > MAX_DIFF_WORK || text.length > MAX_DIFF_WORK) return null;
+      work.hunkTriesLeft--;
+      return multiHunk(text, c.text, c.ref, opts, work);
+    };
+    let hunk = tryFull(edgeEntry);
+    if (hunk === null) for (const c of candidates) {
+      if (c.cut) continue;
+      hunk = tryFull(c);
+      if (hunk !== null) break;
+    }
+    if (hunk === null && index.full) {
+      for (let i = index.full.length - 1; i >= 0 && work.hunkTriesLeft > 0; i--) {
+        hunk = tryFull(index.full[i]);
+        if (hunk !== null) break;
+      }
+    }
+    if (hunk !== null && (edge === null || byteSavings(hunk, edge))) return hunk;
+  }
+  return edge;
+}
+
+// head/tail 截断。返回 { out, m0, m1, mark }：m0..m1 是被删掉的中段在原文中的下标，mark 是插入的
+// 确切标记。首尾在 out 与 text 中逐字相同，JSON 字节相消，只有中段被换成 mark——这是判断截断
+// 是否真的省字节的依据（见 truncateBeneficial），无须扫描整条原文，也不受 head/tail 大小或
+// BYTE_SCAN_LIMIT 影响。
+function truncateText(text, opts) {
+  let start = opts.head, end = text.length - opts.tail;
+  if (start >= end) return null;
+  if (splitsPair(text, start)) start--;
+  if (splitsPair(text, end)) end++;
+  const mark = "\n…[已截断 " + (end - start) + " 字符]…\n";
+  return { out: text.slice(0, start) + mark + text.slice(end), m0: start, m1: end, mark };
+}
+// 截断是否真的让线上字节变短：只比较「被删中段」与「确切标记」，首尾相消；中段必须严格长于标记。
+// 中段极长时以标记长度为停止阈值扫描（只扫一小段即判定），故不受 BYTE_SCAN_LIMIT 限制。
+function truncateBeneficial(text, t) {
+  return wireShorter(t.mark, text.slice(t.m0, t.m1));
+}
+
+// smartTrim：有损，仅在 multiHunk（无损）失败后对超大当前工具输出生效，且必须 opt-in。
+// 在纯 head/tail 截断基础上，从被省略的中段额外保留少量「诊断行」（error/fail/warn 等关键字，
+// 按行首缩进保留结构）与 JSON 首尾；始终以显式标记披露省略范围，绝不静默丢弃。
+function smartTrim(text, opts) {
+  const start = opts.head, end = text.length - opts.tail;
+  // 普通 head-tail 的结果（已按首尾相消判过是否真省，省则给出 out 字符串，否则 null）。
+  const plain = () => {
+    const t = truncateText(text, opts);
+    return t !== null && truncateBeneficial(text, t) ? t.out : null;
+  };
+  // 有损会破坏 JSON 结构：结构化文本直接走无损首尾截断。
+  if (start >= end || looksStructured(text)) return plain();
+  if (text.length > HUGE_LINES * 512) return plain(); // 扫描前先按体量设上限
+  const lines = splitLines(text);
+  const total = text.length;
+  // 计算每个行首偏移，定位被省略区间 [start, end) 覆盖的完整行。
+  let off = 0, firstIdx = -1, lastIdx = -1;
+  const offsets = new Array(lines.length);
+  for (let i = 0; i < lines.length; i++) { offsets[i] = off; off += lines[i].length; }
+  for (let i = 0; i < lines.length; i++) {
+    const lineStart = offsets[i], lineEnd = lineStart + lines[i].length;
+    if (lineEnd > start && lineStart < end) { if (firstIdx < 0) firstIdx = i; lastIdx = i; }
+  }
+  // 行边界本身就在码点边界上；但 firstIdx===0 / 末尾行时回退到下标的 raw 切片，必须在代理对边界
+  // 对齐，否则会切出孤立代理项（isWellFormed 失败、且线上产生非法 UTF-8）。与 truncateText 同策略。
+  let headEnd = offsets.length && firstIdx > 0 ? offsets[firstIdx] : start;
+  if (splitsPair(text, headEnd)) headEnd--;
+  let tailStart = (lastIdx >= 0 && lastIdx + 1 < lines.length) ? offsets[lastIdx + 1] : end;
+  if (splitsPair(text, tailStart)) tailStart++;
+  const headText = text.slice(0, headEnd);
+  const tailText = text.slice(tailStart);
+  // 从被省略的中段按出现顺序挑诊断行，去重并限制数量/总长。
+  let picked = "";
+  let count = 0, pickedBytes = 0;
+  if (firstIdx >= 0) {
+    for (let i = firstIdx; i <= lastIdx && count < MAX_DIAG; i++) {
+      const line = lines[i];
+      if (!DIAG_RE.test(line)) continue;
+      if (pickedBytes + line.length > 2000) break;
+      picked += line; pickedBytes += line.length; count++;
+    }
+  }
+  const omittedAll = total - headText.length - tailText.length;
+  if (!picked) return plain();
+  const inserted = "\n…[已截断 " + omittedAll + " 字符；以下为省略中段里包含 error/fail/warn 等关键字的 "
+    + count + " 行诊断]…\n"
+    + picked
+    + "…[继续省略其余 " + (omittedAll - picked.length) + " 字符]…\n";
+  // 诊断版把被删中段 text.slice(headText.length, tailStart) 换成 inserted，首尾相消。只有 inserted
+  // 严格短于该中段时诊断版才划算；否则回退普通 head-tail（其本身再按同样方式判定，不划算则 null）。
+  // 比较只用 inserted 与中段，中段以 inserted 长度为停止阈值扫描，不受体量与 BYTE_SCAN_LIMIT 影响。
+  if (wireShorter(inserted, text.slice(headText.length, tailStart))) return headText + inserted + tailText;
+  return plain();
+}
+
+function hasCacheControl(body) {
+  if (body.cache_control != null) return true;
+  for (const blocks of [body.system, body.tools]) {
+    if (Array.isArray(blocks) && (blocks.length > 1024 || blocks.some(b => b && b.cache_control != null))) return true;
+  }
+  if (body.messages.length > MAX_HISTORY_MESSAGES) return true;
+  let remaining = MAX_HISTORY_FIELDS;
+  for (const m of body.messages) {
+    if (!m || !Array.isArray(m.content)) continue;
+    if (m.content.length > remaining) return true;
+    remaining -= m.content.length;
+    for (const b of m.content) {
+      if (!b) continue;
+      if (b.cache_control != null) return true;
+      if (b.type !== "tool_result" || !Array.isArray(b.content)) continue;
+      if (b.content.length > remaining || b.content.some(p => p && p.cache_control != null)) return true;
+      remaining -= b.content.length;
+    }
+  }
+  return false;
+}
+
+// 只给未被本轮改写、且不含图片（Bun 可能先压缩/去重，此处不可见）的纯文本 user 消息补末块断点。
+// 用 isImagePlaceholder 前缀识别（而非与旧标记逐字相等），这样 hook 生成的 locator 占位符
+// `[重复图片，已省略][原件见 …，同一张图]` 与旧的裸标记都不会拿到 message 级 cache_control。
+function plainUserText(block) {
+  return block && block.type === "text" && typeof block.text === "string"
+    && !signed(block) && !isImagePlaceholder(block.text);
+}
+
+function injectCacheControl(body, last, allowMessage) {
+  if (hasCacheControl(body)) return;
+  if (Array.isArray(body.tools) && body.tools.length) {
+    const tool = body.tools[body.tools.length - 1];
+    if (tool && typeof tool === "object") tool.cache_control = { type: "ephemeral" };
+  }
+  if (!allowMessage || !last || last.role !== "user" || !Array.isArray(last.content)) return;
+  if (!last.content.length || !last.content.every(plainUserText)) return;
+  last.content[last.content.length - 1].cache_control = { type: "ephemeral" };
+}
+
+export function onRequest(body, ctx) {
+  try {
+    if (!body || !ctx) return;
+    const o = ctx.options || {};
+    const proto = ctx.protocol;
+    const rows = proto === "responses" ? body.input : proto === "gemini" ? body.contents
+      : proto === "chat" || proto === "anthropic" ? body.messages : null;
+    if (!Array.isArray(rows) || !rows.length) return;
+    const last = rows[rows.length - 1];
+    if (!writable(last, proto)) return;
+    const opts = {
+      toolDelta: o.toolDelta !== false,
+      dedupeMin: integer(o.dedupeMin, 512, 1, 1000000),
+      scanMax: integer(o.scanMax, 8388608, 0, 16777216),
+      truncateToolAbove: integer(o.truncateToolAbove, 24000, 1, 16777216),
+      head: integer(o.head, 9000, 0, 16777216), tail: integer(o.tail, 3000, 0, 16777216),
+      trim: o.trim === "smart" || o.smartTrim === true
+    };
+    // 历史工具结果先按长度截短（opt-in），再据其构建去重索引：截断只替换字段、不改索引，文本定位与
+    // 图片槽位随之保持有效。若得到新 body，后续改写都作用在它的数组上，末尾把被改动的数组写回入参。
+    const trimmed = historyTrim(body, proto, o.historyTrim);
+    const request = trimmed || body;
+    const workRows = proto === "responses" ? request.input : proto === "gemini" ? request.contents : request.messages;
+    // Build text locators against the same block order the provider will receive.
+    const historyImages = replaceHistoryImages(request, proto, o);
+    let index, deduped = 0, truncated = 0, imgDeduped = 0;
+    const work = { left: Math.min(opts.scanMax, MAX_DIFF_WORK), exactLeft: opts.scanMax,
+      hunkLeft: Math.min(opts.scanMax, MAX_DIFF_WORK), hunkTriesLeft: MAX_HUNK_TRIES };
+    visitText(workRows[workRows.length - 1], proto, { left: MAX_HISTORY_FIELDS }, (obj, key, tool) => {
+      if (!tool) return;
+      const text = obj[key];
+      if (text.length >= opts.dedupeMin) {
+        if (!index) index = historyIndex(workRows, proto, opts);
+        const replacement = delta(text, index, opts, work);
+        if (replacement !== null && byteSavings(replacement, text)) {
+          obj[key] = replacement;
+          deduped++;
+          return;
+        }
+      }
+      if (text.length > opts.truncateToolAbove) {
+        // smartTrim 有损且 opt-in；structured JSON 保持结构，走无损首尾截断。smartTrim 内部已保证
+        // 只在确实比原文更短、且不比普通 head-tail 更大时才用诊断版，否则回退 head-tail。
+        if (opts.trim && !looksStructured(text)) {
+          const replacement = smartTrim(text, opts);
+          if (replacement !== null) { obj[key] = replacement; truncated++; }
+        } else {
+          // 普通 head-tail：首尾在 out 与原文中逐字相同，JSON 字节相消；只比较被删中段与标记，
+          // 不受 head/tail 体量与 BYTE_SCAN_LIMIT 影响（否则 head+tail>1M 时会被误判为不省）。
+          const t = truncateText(text, opts);
+          if (t !== null && truncateBeneficial(text, t)) { obj[key] = t.out; truncated++; }
+        }
+      }
+    });
+    if (o.imageDedupe !== false) {
+      imgDeduped = omitDuplicates(planImages(request, proto, o));
+    }
+    // Adding a breakpoint after changing history would mark a different prefix for caching. Both
+    // history-image omission (historyImages) and historyTrim rewrites change the history prefix, so
+    // skip the WHOLE auto-cache injection (tool breakpoint included), not just the message one.
+    if (!historyImages && !trimmed && proto === "anthropic" && (o.cacheControl == null || o.cacheControl === "auto")) {
+      injectCacheControl(request, workRows[workRows.length - 1], deduped + truncated + imgDeduped === 0);
+    }
+    // 历史截断可能替换了某些条目/块，把它们写回入参的数组；未改动时 rows、request 与 body 同源，
+    // 此赋值是幂等的（无改写）。全部逻辑都作用在 request/workRows 上，最后只需回写一次。
+    if (trimmed) {
+      if (proto === "responses") body.input = workRows;
+      else if (proto === "gemini") body.contents = workRows;
+      else body.messages = workRows;
+    }
+    if (o.debug) console.log("squeeze: " + proto + " dedupe=" + deduped + " truncate=" + truncated
+      + " imgDedupe=" + imgDeduped + " historyImages=" + historyImages + " historyTrim=" + (trimmed ? 1 : 0));
+    return body;
+  } catch (e) {
+    console.log("squeeze: " + (e && e.message ? e.message : String(e)));
+  }
+}

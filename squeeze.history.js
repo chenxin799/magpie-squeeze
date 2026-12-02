@@ -1,0 +1,603 @@
+// 历史工具结果截断（historyTrim）：把「已读历史」里超过 maxToolLength 的工具结果在词边界处截短。
+//
+// 移植自 @magpie-community/middleware-history-trim 0.2.0 的「工具结果按长度截断」这一子集
+// （history-trim.middleware.js）。只保留该步；空白折叠、系统提示去重、相邻重复消息删除，以及
+// body.system / OpenAI Responses / Gemini 的 opt-in 扩展均不纳入。下列截断函数（词边界回退、
+// 代理对保护、head / head-tail 两种模式）逐字对应参考实现，以保持相同输入产生相同输出字节。
+// 字符串型工具结果与之逐字节相同；数组型结果（anthropic tool_result.content、responses output
+// 数组）改为「逐个文本块原地截断、绝不删块」——单文本块数组仍与参考实现一致；多文本块时参考
+// 实现会丢弃中段块，这里刻意保留块数与下标（见 cutTextParts），以满足「只替换字段、不改索引」。
+//
+// 参考实现为 MIT 许可，复制部分保留其版权与许可声明：
+//
+//   MIT License
+//
+//   Copyright (c) 2026 diegosouzapw, OmniRoute contributors
+//     (the lite engine this middleware is ported from: https://github.com/cheaper-inference/OmniRoute)
+//   Copyright (c) 2026 manjughosa
+//     (the magpie gateway middleware port)
+//
+//   Permission is hereby granted, free of charge, to any person obtaining a copy
+//   of this software and associated documentation files (the "Software"), to deal
+//   in the Software without restriction, including without limitation the rights
+//   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+//   copies of the Software, and to permit persons to whom the Software is
+//   furnished to do so, subject to the following conditions:
+//
+//   The above copyright notice and this permission notice shall be included in all
+//   copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+//   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+//   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+//   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+//   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+//   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+//   SOFTWARE.
+//
+// 配置合同（ctx.options.historyTrim）：
+//   false / 缺省（默认）  关闭，历史字节完全不动，保持旧行为。
+//   true                  开启，取默认项。
+//   {
+//     maxToolLength: 2000,               // 256..1000000 之外或非数字回退 2000
+//     truncationMode: "head",            // 默认 "head"；"head-tail" 保留 65% 头 + 35% 尾
+//     foldBlankLines: false,             // 默认关；独立开关，见下
+//     protocols: ["anthropic", "chat", "responses", "gemini"] // 缺省时处理四种协议
+//   }
+//
+// 原 history-trim 的 preserveSystemPrompt / preserveToolErrors 默认即为我们的固定行为。
+// 迁移启用了 trimResponses、关闭了 trimGemini 的配置时，protocols 须排除 "gemini"。
+//
+// 边界（与任务要求一致）：
+//   - 只作用于历史：最后一条 assistant/model 条目及其之前；当前轮（最后模型条目之后，含并行工具
+//     结果）一律不动。
+//   - 不碰有签名的条目/块（thought / thoughtSignature / signature 等）。
+//   - 不碰带显式缓存的请求：body 顶层、system/tools、消息或块（含 tool_result 内层）出现
+//     cache_control 时整体跳过——改写历史会改变已缓存前缀。
+//   - 不碰错误输出：Anthropic is_error===true 的 tool_result、Gemini response.error != null 的
+//     functionResponse 原样保留（无论截断模式）。
+//   - 空行折叠（foldBlankLines，opt-in）只折叠「历史纯文本消息」：system / developer 消息、工具
+//     结果（tool / function_call_output / functionResponse）、代码围栏（``` / ~~~）内的文本，以及
+//     本插件的 delta / 图片定位标记一律不碰。
+//
+// 只替换文本字段，不改数组索引、块数或顺序，因此 squeeze 的工具文本 delta 引用（消息号/文本序号）
+// 与图片定位（消息号/内容块路径）保持有效。历史文本应先经本步处理，再构建去重索引。
+//
+// 返回：无改写返回 undefined（网关不重复序列化整包）；有改写返回新的 body（浅拷贝 + 被替换的数组
+// 与条目，未改动的条目保持同一引用）。
+
+const DEFAULT_MAX_TOOL_LENGTH = 2000;
+const MIN_MAX_TOOL_LENGTH = 256;
+const MAX_MAX_TOOL_LENGTH = 1000000;
+const TOOL_TRUNCATION_LOOKBACK = 80;
+const HEAD_RATIO = 0.65;
+const TRUNCATION_SUFFIX = "\n...[truncated]";
+const MAX_BLOCKS = 256;
+
+function resolveMaxToolLength(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return DEFAULT_MAX_TOOL_LENGTH;
+  const n = Math.floor(value);
+  if (n < MIN_MAX_TOOL_LENGTH || n > MAX_MAX_TOOL_LENGTH) return DEFAULT_MAX_TOOL_LENGTH;
+  return n;
+}
+
+// false / 缺省 -> null（关闭）；true -> 默认；对象 -> 检查协议范围并读取自定义选项。
+function resolveOptions(raw, proto) {
+  if (!raw) return null;
+  const o = raw === true ? {} : (typeof raw === "object" ? raw : null);
+  if (!o) return null;
+  const protocols = o.protocols;
+  if (protocols !== undefined && !(Array.isArray(protocols) && protocols.includes(proto))) return null;
+  return {
+    maxToolLength: resolveMaxToolLength(o.maxToolLength),
+    truncationMode: o.truncationMode === "head-tail" ? "head-tail" : "head",
+    foldBlankLines: o.foldBlankLines === true,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 词边界 / 代理对 / head 与 head-tail 截断（对应参考实现的同名函数）
+// ---------------------------------------------------------------------------
+
+function isWordChar(char) {
+  return char !== undefined && /\S/.test(char);
+}
+
+function findWhitespaceBackward(content, cutIndex) {
+  const windowStart = Math.max(0, cutIndex - TOOL_TRUNCATION_LOOKBACK);
+  for (let i = cutIndex; i > windowStart; i--) {
+    if (!isWordChar(content[i - 1])) return i - 1;
+  }
+  return -1;
+}
+
+function findWhitespaceForward(content, cutIndex) {
+  const windowEnd = Math.min(content.length, cutIndex + TOOL_TRUNCATION_LOOKBACK);
+  for (let i = cutIndex; i < windowEnd; i++) {
+    if (!isWordChar(content[i])) return i;
+  }
+  return -1;
+}
+
+function backOffToWordBoundary(content, cutIndex) {
+  const onWordBoundary = !isWordChar(content[cutIndex - 1]) || !isWordChar(content[cutIndex]);
+  if (onWordBoundary) return cutIndex;
+  const backward = findWhitespaceBackward(content, cutIndex);
+  if (backward !== -1) return backward;
+  const forward = findWhitespaceForward(content, cutIndex);
+  if (forward !== -1) return forward;
+  return cutIndex;
+}
+
+function isHighSurrogate(code) {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code) {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+function avoidSplitSurrogate(text, cutIndex) {
+  if (cutIndex <= 0 || cutIndex >= text.length) return cutIndex;
+  return isHighSurrogate(text.charCodeAt(cutIndex - 1)) && isLowSurrogate(text.charCodeAt(cutIndex))
+    ? cutIndex - 1
+    : cutIndex;
+}
+
+function avoidSplitSurrogateForward(text, cutIndex) {
+  if (cutIndex <= 0 || cutIndex >= text.length) return cutIndex;
+  return isHighSurrogate(text.charCodeAt(cutIndex - 1)) && isLowSurrogate(text.charCodeAt(cutIndex))
+    ? cutIndex + 1
+    : cutIndex;
+}
+
+function findHeadCut(text, budget) {
+  if (budget < text.length && text[budget] !== "\n" && text[budget - 1] !== "\n") {
+    const windowStart = Math.max(0, budget - TOOL_TRUNCATION_LOOKBACK);
+    for (let i = budget - 1; i >= windowStart; i--) {
+      if (text[i] === "\n") return i;
+    }
+  }
+  return backOffToWordBoundary(text, budget);
+}
+
+function findTailCut(text, target) {
+  const windowEnd = Math.min(text.length, target + TOOL_TRUNCATION_LOOKBACK);
+  for (let i = target; i < windowEnd; i++) {
+    if (text[i] === "\n") return i + 1;
+  }
+  if (!isWordChar(text[target - 1]) || !isWordChar(text[target])) return target;
+  const forward = findWhitespaceForward(text, target);
+  if (forward !== -1) return forward + 1;
+  const backward = findWhitespaceBackward(text, target);
+  if (backward !== -1) return backward + 1;
+  return target;
+}
+
+// JSON 线上字节：与 squeeze.middleware.js 的 jsonStrBytes 同义（moejs 无 Buffer，逐码元内联计数）。
+// JSON.stringify 的字符串内容会对 " \ \n \r \t \b \f 记 2 字节、其余 0x00..0x1f 记 6 字节
+// （\u00XX）、未配对代理项记 6 字节（\udXXX）；其余按 UTF-8 码元宽度。累计超过 stop 提前返回 -1。
+const BYTE_SCAN_LIMIT = 1 << 20;
+function jsonStrBytes(s, stop) {
+  let n = 0;
+  const len = s.length;
+  for (let i = 0; i < len; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) {
+      if (c === 0x22 || c === 0x5c || c === 0x0a || c === 0x0d || c === 0x09 || c === 0x08 || c === 0x0c) n += 2;
+      else if (c < 0x20) n += 6;
+      else n += 1;
+    } else if (c < 0x800) {
+      n += 2;
+    } else if (c >= 0xd800 && c <= 0xdbff) {
+      const d = i + 1 < len ? s.charCodeAt(i + 1) : 0;
+      if (d >= 0xdc00 && d <= 0xdfff) { n += 4; i++; }
+      else n += 6;
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      n += 6;
+    } else {
+      n += 3;
+    }
+    if (n > stop) return -1;
+  }
+  return n;
+}
+// small 的 JSON 线上字节是否严格少于 larger 的。larger 只扫到超过 small 的字节数为止。
+function wireShorter(small, larger) {
+  if (small.length > BYTE_SCAN_LIMIT) return false;
+  const sb = jsonStrBytes(small, Infinity);
+  if (sb < 0) return false;
+  return jsonStrBytes(larger, sb) < 0;
+}
+
+// head 模式：结果（头 + ASCII 后缀）严格短于原文才采用。ASCII 后缀在 JSON 线上恒为
+// 14+2=16 字节，「更短则线上必更少」，故按字符长度比较安全。
+function cutTextHead(text, maxLength) {
+  const cutIndex = avoidSplitSurrogate(text, backOffToWordBoundary(text, maxLength));
+  const result = text.slice(0, cutIndex) + TRUNCATION_SUFFIX;
+  return result.length < text.length ? result : text;
+}
+
+// head-tail 模式：标记含代理项数字，且首尾被删部分可能含大量转义字符——必须按 JSON 线上字节判断
+// 是否真省，绝不能只凭较短 1 个 JS 字符就采纳（那可能反而让线上字节变大）。
+function cutTextHeadTail(text, maxLength) {
+  const headBudget = Math.floor(maxLength * HEAD_RATIO);
+  const tailBudget = maxLength - headBudget;
+  const headEnd = avoidSplitSurrogate(text, findHeadCut(text, headBudget));
+  const tailStart = avoidSplitSurrogateForward(text, findTailCut(text, text.length - tailBudget));
+  if (tailStart <= headEnd) return text;
+  const omitted = tailStart - headEnd;
+  const result = text.slice(0, headEnd) + "\n...[truncated " + omitted + " chars]...\n" + text.slice(tailStart);
+  return wireShorter(result, text) ? result : text;
+}
+
+function cutText(text, maxLength, mode) {
+  if (text.length <= maxLength) return text;
+  return mode === "head-tail" ? cutTextHeadTail(text, maxLength) : cutTextHead(text, maxLength);
+}
+
+// 数组型内容（anthropic tool_result.content、responses output 数组）：逐个文本块原地截断，
+// 绝不删除/重排任何块——保留块数、顺序与下标，使 squeeze 的工具文本引用与图片定位始终有效。
+// 单文本块的数组，其结果与参考实现逐字节相同；多文本块时参考实现会丢弃中段块，这里改为各自
+// 按 maxToolLength 截断，是刻意的索引安全差异。
+function cutTextParts(parts, maxLength, mode, textPredicate) {
+  let changed = false;
+  const out = parts.map((part) => {
+    if (!textPredicate(part)) return part;
+    const cut = cutText(part.text, maxLength, mode);
+    if (cut === part.text) return part;
+    changed = true;
+    return { ...part, text: cut };
+  });
+  return { parts: changed ? out : parts, changed };
+}
+
+// ---------------------------------------------------------------------------
+// 协议适配
+// ---------------------------------------------------------------------------
+
+function record(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+// 任何签名块都不改写。除 thought/thoughtSignature/signature 外，Anthropic 的 thinking /
+// redacted_thinking 块同样绑定签名，禁止改写（与图片模块的保留规则一致）。
+function signed(x) {
+  return record(x) && (x.thought === true || x.thoughtSignature != null
+    || x.thought_signature != null || x.signature != null
+    || x.type === "thinking" || x.type === "redacted_thinking");
+}
+
+function isPlainTextBlock(block) {
+  return record(block) && !signed(block) && block.type === "text" && typeof block.text === "string";
+}
+
+function isResponsesTextPart(part) {
+  return record(part) && !signed(part)
+    && (part.type === "input_text" || part.type === "output_text" || part.type === "text")
+    && typeof part.text === "string";
+}
+
+// ---------------------------------------------------------------------------
+// 空行折叠（foldBlankLines，opt-in；默认关）
+// 只折叠历史「纯文本消息」里连续 3+ 换行的空行串，不改行尾、不碰工具结果/系统/代码/标记。
+// 参考插件 0.2.0 的 foldText 还会去行尾空白并折叠空白块；这里刻意更窄、更安全：
+//   - 仅 `\n{3,}` -> `\n\n`；不碰行尾、不碰数组内容块、不碰 tool_result 内层。
+//   - 围栏代码块（``` / ~~~）内外按 CommonMark 计：围栏内不折叠。
+//   - 命中本插件标记语法的文本（delta / 图片 / 旧 [truncated]）一律不折叠，避免破坏可重建性。
+// ---------------------------------------------------------------------------
+
+// squeeze 自身插入或识别、且依赖精确字节的标记：命中即放弃折叠该文本。
+const MARKER_RE = /\[…|已截断 \d+ 字符|与…|与前文重复|与后文重复|\[truncated|【截断|已省略 \d+ 字符|重复图片，已省略|历史图片，已省略/;
+const FENCE_RE = /^ {0,3}(`{3,}|~{3,})/;
+
+// 按行切分并保留结尾 \n（最后一行可能没有）。供折叠用，避免正则跨行回溯。
+function lines(text) {
+  const out = [];
+  let i = 0;
+  for (let j = 0; j < text.length; j++) {
+    if (text.charCodeAt(j) === 10) { out.push(text.slice(i, j + 1)); i = j + 1; }
+  }
+  if (i < text.length) out.push(text.slice(i));
+  return out;
+}
+
+// 返回 { text, changed }：把围栏外的连续 3+ 换行压成 2 个（与参考插件 foldText 的
+// /\n{3,}/g -> "\n\n" 逐字一致），围栏代码块内原样保留。逐行扫描，只在「围栏外」的连续
+// 文本块上执行该替换，因此代码块里的空行不受影响。
+function foldBlankLines(text) {
+  if (typeof text !== "string" || text.indexOf("\n\n\n") < 0) return { text, changed: false };
+  if (MARKER_RE.test(text)) return { text, changed: false };
+  const ls = lines(text);
+  let out = "";
+  let buf = "";        // 围栏外待折叠的连续文本
+  let fence = null;    // 当前围栏标记（如 "````"），null 表示不在围栏内
+  const flush = () => { if (buf) { out += buf.replace(/\n{3,}/g, "\n\n"); buf = ""; } };
+  for (const line of ls) {
+    const m = FENCE_RE.exec(line);
+    if (fence === null) {
+      if (m) { flush(); fence = m[1]; out += line; } // 开围栏：此前内容先折叠，围栏行起受保护
+      else buf += line;
+    } else {
+      out += line; // 围栏内原样
+      if (m && m[1].charCodeAt(0) === fence.charCodeAt(0)
+        && m[1].length >= fence.length && /^\s*$/.test(line.slice(m[1].length))) fence = null;
+    }
+  }
+  flush();
+  return out === text ? { text, changed: false } : { text: out, changed: true };
+}
+
+function isModelItem(proto, item) {
+  if (!record(item)) return false;
+  if (proto === "chat" || proto === "anthropic") return item.role === "assistant";
+  if (proto === "responses") return item.role === "assistant" || item.type === "function_call";
+  if (proto === "gemini") return item.role === "model";
+  return false;
+}
+
+// 最后一条 model 条目之后即「当前轮」，不碰；没有 model 条目则整段都是当前轮。
+function turnStart(items, proto) {
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (isModelItem(proto, items[i])) return i + 1;
+  }
+  return 0;
+}
+
+// 请求是否带显式缓存断点；带则整体跳过，避免改动已缓存前缀。
+function explicitCache(body, rows) {
+  if (record(body) && body.cache_control != null) return true;
+  for (const group of [body && body.system, body && body.tools]) {
+    if (Array.isArray(group) && group.some((b) => b && b.cache_control != null)) return true;
+  }
+  for (const item of rows) {
+    if (!record(item)) continue;
+    if (item.cache_control != null) return true;
+    // 扫描 content / parts，以及 Responses 工具输出条目的 output 数组（内容块上可能带 cache_control）。
+    const blocks = Array.isArray(item.content) ? item.content
+      : Array.isArray(item.parts) ? item.parts
+      : Array.isArray(item.output) ? item.output : null;
+    if (!blocks) continue;
+    if (blocks.length > MAX_BLOCKS) return true;
+    for (const b of blocks) {
+      if (!b) continue;
+      if (b.cache_control != null) return true;
+      if (b.type === "tool_result" && Array.isArray(b.content)) {
+        if (b.content.length > MAX_BLOCKS) return true;
+        for (const p of b.content) if (p && p.cache_control != null) return true;
+      }
+    }
+  }
+  return false;
+}
+
+// 截断单个工具文本字段的字符串内容。
+function cutStringField(container, key, opts) {
+  const cut = cutText(container[key], opts.maxToolLength, opts.truncationMode);
+  if (cut === container[key]) return null;
+  return { ...container, [key]: cut };
+}
+
+// Anthropic 的 user 消息：tool_result 块，字符串或 text 数组，跳过 is_error。
+function cutAnthropicItem(item, opts) {
+  if (!record(item) || item.role !== "user" || !Array.isArray(item.content)) return item;
+  if (signed(item) || item.content.length > MAX_BLOCKS) return item;
+  let changed = false;
+  const content = item.content.map((block) => {
+    if (!record(block) || block.type !== "tool_result" || signed(block)) return block;
+    if (block.is_error === true) return block; // 错误输出不碰
+    const inner = block.content;
+    if (typeof inner === "string") {
+      const replaced = cutStringField(block, "content", opts);
+      if (!replaced) return block;
+      changed = true;
+      return replaced;
+    }
+    if (Array.isArray(inner)) {
+      if (inner.length > MAX_BLOCKS) return block;
+      const r = cutTextParts(inner, opts.maxToolLength, opts.truncationMode, isPlainTextBlock);
+      if (!r.changed) return block;
+      changed = true;
+      return { ...block, content: r.parts };
+    }
+    return block;
+  });
+  return changed ? { ...item, content } : item;
+}
+
+// Chat 的 role:"tool" 消息，content 为字符串。
+function cutChatItem(item, opts) {
+  if (!record(item) || item.role !== "tool" || typeof item.content !== "string" || signed(item)) return item;
+  const replaced = cutStringField(item, "content", opts);
+  return replaced || item;
+}
+
+// OpenAI Responses 的 function_call_output：output 为字符串或 text 数组。
+function cutResponsesItem(item, opts) {
+  if (!record(item) || item.type !== "function_call_output" || signed(item)) return item;
+  const output = item.output;
+  if (typeof output === "string") {
+    const replaced = cutStringField(item, "output", opts);
+    return replaced || item;
+  }
+  if (Array.isArray(output)) {
+    if (output.length > MAX_BLOCKS) return item;
+    const r = cutTextParts(output, opts.maxToolLength, opts.truncationMode, isResponsesTextPart);
+    if (!r.changed) return item;
+    return { ...item, output: r.parts };
+  }
+  return item;
+}
+
+// Gemini：functionResponse.response 里的超长字符串字段按总预算分摊（保留短字段）。
+function cutGeminiFunctionResponse(resp, opts) {
+  const keys = Object.keys(resp);
+  const strKeys = [];
+  let totalLen = 0;
+  for (let i = 0; i < keys.length; i++) {
+    const v = resp[keys[i]];
+    if (typeof v === "string") { strKeys.push(keys[i]); totalLen += v.length; }
+  }
+  if (totalLen <= opts.maxToolLength || strKeys.length === 0) return null;
+
+  let budget = opts.maxToolLength;
+  let pending = strKeys;
+  while (pending.length > 0) {
+    const share = Math.floor(budget / pending.length);
+    const nextPending = [];
+    let kept = 0;
+    for (let i = 0; i < pending.length; i++) {
+      const k = pending[i];
+      if (resp[k].length <= share) kept += resp[k].length;
+      else nextPending.push(k);
+    }
+    if (nextPending.length === pending.length) break;
+    budget -= kept;
+    pending = nextPending;
+  }
+  if (pending.length === 0) return null;
+
+  const baseShare = Math.floor(budget / pending.length);
+  const extra = budget - baseShare * pending.length;
+  const nextResp = { ...resp };
+  let changed = false;
+  let afterLen = totalLen;
+  for (let i = 0; i < pending.length; i++) {
+    const k = pending[i];
+    const fieldBudget = baseShare + (i === 0 ? extra : 0);
+    if (fieldBudget <= 0) continue;
+    const cut = cutText(resp[k], fieldBudget, opts.truncationMode);
+    if (cut.length < resp[k].length) {
+      nextResp[k] = cut;
+      afterLen -= resp[k].length - cut.length;
+      changed = true;
+    }
+  }
+  if (!changed || afterLen >= totalLen) return null;
+  return nextResp;
+}
+
+function cutGeminiItem(item, opts) {
+  if (!record(item) || !Array.isArray(item.parts) || signed(item)) return item;
+  if (item.parts.length > MAX_BLOCKS) return item;
+  let changed = false;
+  const parts = item.parts.map((part) => {
+    if (!record(part) || signed(part)) return part;
+    // 保留原键名（snake_case function_response 或 camelCase functionResponse），不强行改写键。
+    const key = part.functionResponse != null ? "functionResponse"
+      : part.function_response != null ? "function_response" : null;
+    if (!key) return part;
+    const fr = part[key];
+    if (!record(fr) || !record(fr.response)) return part;
+    if (fr.response.error != null) return part; // 错误输出不碰
+    const nextResp = cutGeminiFunctionResponse(fr.response, opts);
+    if (!nextResp) return part;
+    changed = true;
+    return { ...part, [key]: { ...fr, response: nextResp } };
+  });
+  return changed ? { ...item, parts } : item;
+}
+
+function cutItem(proto, item, opts) {
+  if (proto === "chat") return cutChatItem(item, opts);
+  if (proto === "anthropic") return cutAnthropicItem(item, opts);
+  if (proto === "responses") return cutResponsesItem(item, opts);
+  if (proto === "gemini") return cutGeminiItem(item, opts);
+  return item;
+}
+
+// 判断某条目是否是「纯文本消息」——空行折叠的唯一作用对象。工具结果、系统、含图片/签名的消息
+// 一律排除。只处理字符串内容或「全部为 text 块」的数组内容。
+function humanTextKind(proto, item) {
+  if (!record(item) || signed(item)) return null;
+  if (proto === "chat" || proto === "anthropic") {
+    if (item.role === "tool" || item.role === "system") return null;
+    if (item.role !== "user" && item.role !== "assistant") return null;
+    if (item.tool_calls != null || item.function_call != null) return null; // 带工具调用的消息不折叠
+    if (typeof item.content === "string") return "string";
+    if (Array.isArray(item.content)) {
+      if (item.content.length === 0 || item.content.length > MAX_BLOCKS) return null;
+      for (const b of item.content) if (!isPlainTextBlock(b)) return null; // 含图片/工具块等 -> 排除
+      return "blocks";
+    }
+    return null;
+  }
+  if (proto === "responses") {
+    if (item.type !== undefined && item.type !== "message") return null; // function_call / output 排除
+    if (item.role !== "user" && item.role !== "assistant") return null;   // system/developer 排除
+    if (typeof item.content === "string") return "string";
+    if (Array.isArray(item.content)) {
+      if (item.content.length === 0 || item.content.length > MAX_BLOCKS) return null;
+      for (const p of item.content) if (!isResponsesTextPart(p)) return null;
+      return "blocks";
+    }
+    return null;
+  }
+  if (proto === "gemini") {
+    if (item.role !== "user" && item.role !== "model") return null;
+    if (!Array.isArray(item.parts) || item.parts.length === 0 || item.parts.length > MAX_BLOCKS) return null;
+    for (const p of item.parts) {
+      if (!record(p) || signed(p) || typeof p.text !== "string") return null; // functionCall/Response、图片等排除
+    }
+    return "blocks";
+  }
+  return null;
+}
+
+// 对「纯文本消息」做空行折叠；返回原条目或新条目（新对象，块数/顺序不变）。
+function foldItem(proto, item) {
+  const kind = humanTextKind(proto, item);
+  if (!kind) return item;
+  if (kind === "string") {
+    const r = foldBlankLines(item.content);
+    return r.changed ? { ...item, content: r.text } : item;
+  }
+  // blocks 形式：逐块折叠文本（predicate 已保证全是文本块、且非签名）。
+  let changed = false;
+  const key = proto === "gemini" ? "parts" : "content";
+  const list = item[key].map((block) => {
+    const r = foldBlankLines(block.text);
+    if (!r.changed) return block;
+    changed = true;
+    return { ...block, text: r.text };
+  });
+  return changed ? { ...item, [key]: list } : item;
+}
+
+function rowsOf(body, proto) {
+  if (!record(body)) return null;
+  if (proto === "responses") return Array.isArray(body.input) ? body.input : null;
+  if (proto === "gemini") return Array.isArray(body.contents) ? body.contents : null;
+  if (proto === "chat" || proto === "anthropic") return Array.isArray(body.messages) ? body.messages : null;
+  return null;
+}
+
+function withRows(body, proto, rows) {
+  const next = { ...body };
+  if (proto === "responses") next.input = rows;
+  else if (proto === "gemini") next.contents = rows;
+  else next.messages = rows;
+  return next;
+}
+
+// 入口。仅改写历史中（最后一条 model 条目之前）的工具结果文本字段；无改写返回 undefined。
+export function historyTrim(body, proto, rawOptions) {
+  const opts = resolveOptions(rawOptions, proto);
+  if (!opts) return undefined;
+  const rows = rowsOf(body, proto);
+  if (!rows || rows.length === 0) return undefined;
+  if (explicitCache(body, rows)) return undefined;
+  const start = turnStart(rows, proto);
+  if (start === 0) return undefined; // 没有已读历史
+
+  let changed = false;
+  const out = rows.map((item, index) => {
+    if (index >= start) return item; // 当前轮不碰
+    let next = cutItem(proto, item, opts);
+    if (opts.foldBlankLines) next = foldItem(proto, next);
+    if (next !== item) changed = true;
+    return next;
+  });
+  if (!changed) return undefined;
+  return withRows(body, proto, out);
+}

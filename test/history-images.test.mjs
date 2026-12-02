@@ -1,0 +1,295 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { onRequest } from "../squeeze.middleware.js";
+import {
+  imagePlaceholder, isHistoryImagePlaceholder, isImagePlaceholder, omitDuplicates, planImages, replaceHistoryImages,
+} from "../squeeze.images.js";
+
+const KEEP_ONE = { historyImageKeepTurns: 1 };
+// A 1×1 inline PNG and a distinguishable base64 payload for identity comparisons.
+const DATA = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+Xl1sAAAAASUVORK5CYII=";
+const OTHER = "AwQF".repeat(128);
+const PLACEHOLDER = "[历史图片，已省略]";
+
+const formats = {
+  anthropic: {
+    body: messages => ({ messages }),
+    user: (...content) => ({ role: "user", content }),
+    reply: () => ({ role: "assistant", content: "ok" }),
+    output: (id, image, error = false) => ({
+      role: "user", content: [{ type: "tool_result", tool_use_id: id, is_error: error, content: [image] }],
+    }),
+    image: (data = DATA) => ({ type: "image", source: { type: "base64", media_type: "image/png", data } }),
+    text: text => ({ type: "text", text }),
+    parts: row => row.content,
+    outputParts: row => row.content[0].content,
+  },
+  chat: {
+    body: messages => ({ messages }),
+    user: (...content) => ({ role: "user", content }),
+    reply: () => ({ role: "assistant", content: "ok" }),
+    output: (id, image) => ({ role: "tool", tool_call_id: id, content: [image] }),
+    image: (data = DATA) => ({ type: "image_url", image_url: { url: "data:image/png;base64," + data } }),
+    text: text => ({ type: "text", text }),
+    parts: row => row.content,
+    outputParts: row => row.content,
+  },
+  responses: {
+    body: input => ({ input }),
+    user: (...content) => ({ type: "message", role: "user", content }),
+    reply: () => ({ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }),
+    output: (id, image) => ({ type: "function_call_output", call_id: id, id: "output-" + id, output: [image] }),
+    image: (data = DATA) => ({ type: "input_image", image_url: "data:image/png;base64," + data, detail: "high" }),
+    text: text => ({ type: "input_text", text }),
+    parts: row => row.content,
+    outputParts: row => row.output,
+  },
+  gemini: {
+    body: contents => ({ contents }),
+    user: (...parts) => ({ role: "user", parts }),
+    reply: () => ({ role: "model", parts: [{ text: "ok" }] }),
+    output: (id, image) => ({ role: "user", parts: [{ functionResponse: { id, name: "screen", response: {} } }, image] }),
+    image: (data = DATA) => ({ inlineData: { mimeType: "image/png", data } }),
+    text: text => ({ text }),
+    parts: row => row.parts,
+    outputParts: row => row.parts.slice(1),
+  },
+};
+
+for (const [protocol, f] of Object.entries(formats)) {
+  test(`${protocol} keeps the last user turn and all its parallel tool outputs`, () => {
+    const old = f.user(f.text("old prompt"), f.image());
+    const oldOutput = f.output("old", f.image(OTHER));
+    const latest = f.user(f.text("current prompt"), f.image());
+    const a = f.output("parallel-a", f.image());
+    const b = f.output("parallel-b", f.image(OTHER));
+    const body = f.body([old, f.reply(), oldOutput, f.reply(), latest, f.reply(), a, b]);
+    const expected = structuredClone(body);
+    const expectedRows = Object.values(expected)[0];
+    f.parts(expectedRows[0])[1] = f.text(PLACEHOLDER);
+    if (protocol === "gemini") expectedRows[2].parts[1] = f.text(PLACEHOLDER);
+    else f.outputParts(expectedRows[2])[0] = f.text(PLACEHOLDER);
+
+    assert.equal(replaceHistoryImages(body, protocol, KEEP_ONE), 2);
+    assert.deepEqual(body, expected);
+    assert.equal(replaceHistoryImages(body, protocol, KEEP_ONE), 0);
+  });
+
+  test(`${protocol} keeps a current copy when only a prunable origin matches`, () => {
+    const old = f.user(f.image());
+    const current = f.user(f.image(), f.image());
+    const body = f.body([old, f.reply(), current]);
+    // The Bun stage runs before pruning. It may dedupe against another current copy.
+    assert.equal(omitDuplicates(planImages(body, protocol, KEEP_ONE)), 1);
+    assert.deepEqual(f.parts(current)[0], f.image());
+    assert.deepEqual(f.parts(current)[1], f.text(imagePlaceholder("本条消息内容块 1 的图片")));
+    assert.equal(replaceHistoryImages(body, protocol, KEEP_ONE), 1);
+    assert.equal(omitDuplicates(planImages(body, protocol, KEEP_ONE)), 0);
+    assert.deepEqual(f.parts(old)[0], f.text(PLACEHOLDER));
+    assert.deepEqual(f.parts(current)[0], f.image());
+  });
+
+  test(`${protocol} allows a Bun locator into retained history without blocking pruning`, () => {
+    const old = f.user(f.image(OTHER));
+    const recent = f.user(f.image());
+    const current = f.user(f.image());
+    const body = f.body([old, f.reply(), recent, f.reply(), current]);
+    const options = { historyImageKeepTurns: 2 };
+    assert.equal(omitDuplicates(planImages(body, protocol, options)), 1);
+    assert.equal(replaceHistoryImages(body, protocol, options), 1);
+    assert.deepEqual(f.parts(current)[0], f.text(imagePlaceholder("消息 3 内容块 1 的图片")));
+    assert.deepEqual(f.parts(recent)[0], f.image());
+    assert.deepEqual(f.parts(old)[0], f.text(PLACEHOLDER));
+  });
+}
+
+test("Responses-only retention scopes middleware pruning and the shared image planner", () => {
+  const options = {
+    ...KEEP_ONE, historyImageProtocols: ["responses"], historyImagePlaceholder: "image-slim", cacheControl: "off",
+  };
+  for (const [protocol, f] of Object.entries(formats)) {
+    const old = f.user(f.image());
+    const current = f.user(f.image());
+    const body = f.body([old, f.reply(), current]);
+    const scoped = protocol === "responses";
+
+    // The Bun hook uses this planner before middleware. Outside the scope an old original
+    // remains eligible for ordinary duplicate detection, just as when retention is off.
+    assert.equal(planImages(body, protocol, options)[0].duplicate, !scoped, protocol);
+    onRequest(body, { protocol, options });
+    if (scoped) {
+      assert.match(f.parts(old)[0].text, /^\[\d+(?:\.\d+)? MB image left out here: omitted\]$/);
+      assert.deepEqual(f.parts(current), [f.image()]);
+    } else {
+      assert.deepEqual(f.parts(old), [f.image()]);
+      assert.deepEqual(f.parts(current), [f.text(imagePlaceholder("消息 1 内容块 1 的图片"))]);
+    }
+  }
+});
+
+test("image protocol scopes require an array of exact names", () => {
+  const f = formats.responses;
+  for (const [scope, enabled] of [
+    [undefined, true], [[], false], [null, false], ["responses", false],
+    [{ responses: true }, false], [["Responses", "openai-responses", null], false],
+    [["unknown", "responses", "responses"], true],
+  ]) {
+    const body = f.body([f.user(f.image()), f.reply(), f.user(f.image())]);
+    const options = { ...KEEP_ONE, historyImageProtocols: scope };
+    assert.equal(planImages(body, "responses", options)[0].duplicate, !enabled);
+    assert.equal(replaceHistoryImages(body, "responses", options), Number(enabled));
+  }
+});
+
+test("retention is off by default, requires an integer 1–32, and does not depend on duplicate detection", () => {
+  const f = formats.chat;
+  const old = f.user(f.image());
+  const current = f.user(f.image());
+  const body = f.body([old, f.reply(), current]);
+  for (const value of [undefined, null, 0, -1, 1.5, 33, "1", true, Infinity]) {
+    const options = { historyImageKeepTurns: value };
+    assert.equal(replaceHistoryImages(body, "chat", options), 0);
+    assert.equal(planImages(body, "chat", options)[0].duplicate, true);
+  }
+  assert.equal(replaceHistoryImages(body, "chat"), 0);
+  assert.equal(replaceHistoryImages(body, "chat", { historyImageKeepTurns: 32 }), 0);
+  assert.equal(replaceHistoryImages(body, "chat", { ...KEEP_ONE, imageDedupe: false }), 1);
+  assert.equal(isHistoryImagePlaceholder(f.parts(old)[0].text), true);
+  assert.equal(isImagePlaceholder(f.parts(old)[0].text), true);
+  assert.equal(isHistoryImagePlaceholder(imagePlaceholder("本条消息内容块 1 的图片")), false);
+});
+
+test("merged user rows and tool outputs before a prompt stay within the protected window", () => {
+  for (const protocol of ["anthropic", "gemini"]) {
+    const f = formats[protocol];
+    const old = f.user(f.image());
+    const tool = f.output("parallel", f.image());
+    const first = f.user(f.image());
+    const second = f.user(f.image());
+    const body = f.body([old, f.reply(), tool, first, second]);
+    const before = structuredClone([tool, first, second]);
+    assert.equal(replaceHistoryImages(body, protocol, KEEP_ONE), 1);
+    assert.deepEqual([tool, first, second], before);
+  }
+});
+
+test("Anthropic cache controls anywhere in the prompt prefix leave history byte-identical", () => {
+  const f = formats.anthropic;
+  const cache_control = { type: "ephemeral" };
+  const cases = [
+    body => { body.cache_control = cache_control; },
+    body => { body.system = [{ ...f.text("instructions"), cache_control }]; },
+    body => { body.tools = [{ name: "screen", cache_control }]; },
+    body => { body.messages[0].content[0].cache_control = cache_control; },
+    body => { body.messages[2].content.push({ ...f.text("cached"), cache_control }); },
+    body => { body.messages.splice(2, 0, f.user({ type: "tool_result", tool_use_id: "x", content: [{ ...f.text("nested"), cache_control }] }), f.reply()); },
+  ];
+  for (const addCache of cases) {
+    const body = f.body([f.user(f.image()), f.reply(), f.user(f.image())]);
+    addCache(body);
+    const before = JSON.stringify(body);
+    assert.equal(replaceHistoryImages(body, "anthropic", KEEP_ONE), 0);
+    assert.equal(planImages(body, "anthropic", KEEP_ONE)[0].duplicate, true);
+    assert.equal(JSON.stringify(body), before);
+  }
+});
+
+test("Anthropic preserved thinking protects the preceding prompt from history edits", () => {
+  const f = formats.anthropic;
+  const reply = { role: "assistant", content: [{ type: "thinking", thinking: "", signature: "opaque" }] };
+  const body = f.body([f.user(f.image()), reply, f.user(f.image())]);
+  const before = structuredClone(body);
+  assert.equal(replaceHistoryImages(body, "anthropic", KEEP_ONE), 0);
+  assert.deepEqual(body, before);
+});
+
+test("middleware cannot omit the original of a same-message Bun locator after re-encoding", () => {
+  const f = formats.chat;
+  const old = f.user(f.image(OTHER));
+  const recent = f.user(f.image());
+  const current = f.user(f.image(OTHER), f.image(OTHER));
+  const body = f.body([old, f.reply(), recent, f.reply(), current]);
+  const options = { historyImageKeepTurns: 2 };
+  const bun = planImages(body, "chat", options);
+  assert.equal(omitDuplicates(bun), 1);
+  bun[0].put(DATA, "image/png"); // Simulate compression yielding bytes already in retained history.
+  assert.equal(replaceHistoryImages(body, "chat", options), 1);
+  assert.equal(omitDuplicates(planImages(body, "chat", options)), 0);
+  assert.deepEqual(current.content, [f.image(), f.text(imagePlaceholder("本条消息内容块 1 的图片"))]);
+});
+
+test("an already planned historical locator checks its original at omission time", () => {
+  const f = formats.chat;
+  const old = f.user(f.image());
+  const current = f.user(f.image());
+  const body = f.body([old, f.reply(), current]);
+  const stale = planImages(body, "chat", {});
+  assert.equal(stale[0].duplicate, true);
+  assert.equal(replaceHistoryImages(body, "chat", KEEP_ONE), 1);
+  assert.equal(omitDuplicates(stale), 0);
+  assert.deepEqual(current.content, [f.image()]);
+});
+
+test("known image locators pin old originals, while legacy or unknown locators skip pruning", () => {
+  const f = formats.anthropic;
+  const output = f.output("call", f.image());
+  const old = f.user(f.image(OTHER));
+  const marker = f.text(imagePlaceholder("消息 3 内容块 1/1 的图片"));
+  const current = f.user(marker);
+  const body = f.body([old, f.reply(), output, f.reply(), current]);
+  assert.equal(replaceHistoryImages(body, "anthropic", KEEP_ONE), 1);
+  assert.deepEqual(f.outputParts(output)[0], f.image());
+  assert.deepEqual(current.content[0], marker);
+
+  for (const malformed of ["[重复图片，已省略]", imagePlaceholder("unknown locator")]) {
+    const legacy = f.body([f.user(f.image()), f.reply(), f.output("call", f.text(malformed)), f.reply(), f.user(f.text("now"))]);
+    const before = structuredClone(legacy);
+    assert.equal(replaceHistoryImages(legacy, "anthropic", KEEP_ONE), 0);
+    assert.deepEqual(legacy, before);
+  }
+});
+
+test("signed, unknown, external, malformed, and error bodies retain their original data", () => {
+  const f = formats.anthropic;
+  const error = f.output("err", f.image(), true);
+  const malformedError = f.output("malformed-error", f.image(), "true");
+  const protectedParts = [
+    { ...f.image(), signature: "opaque" },
+    { ...f.image(), metadata: {} },
+    f.image("AB=="),
+    f.image("not base64"),
+    { type: "image", source: { type: "url", url: "https://example.test/image.png" } },
+    { type: "image", source: { type: "file", file_id: "file-1" } },
+    { type: "tool_result", tool_use_id: "signed-tool", signature: "opaque", content: [f.image()] },
+    { type: "tool_result", tool_use_id: "outer-error", is_error: true, content: f.output("nested", f.image()).content },
+  ];
+  const old = f.user(...protectedParts, f.image());
+  const body = f.body([f.user(f.text("old prompt")), f.reply(), old, error, malformedError, f.reply(), f.user(f.text("now"))]);
+  const expected = structuredClone(body);
+  expected.messages[2].content[protectedParts.length] = f.text(PLACEHOLDER);
+  assert.equal(replaceHistoryImages(body, "anthropic", KEEP_ONE), 1);
+  assert.deepEqual(body, expected);
+
+  const g = formats.gemini;
+  const signed = { ...g.image(), thoughtSignature: "opaque" };
+  const signedRow = { ...g.user(g.image()), thought_signature: "opaque" };
+  const geminiError = g.output("failed", g.image());
+  geminiError.parts[0].functionResponse.response.error = "failed";
+  const gemini = g.body([g.user(signed, g.image()), g.reply(), signedRow, geminiError, g.reply(), g.user(g.text("now"))]);
+  const geminiExpected = structuredClone(gemini);
+  geminiExpected.contents[0].parts[1] = g.text(PLACEHOLDER);
+  assert.equal(replaceHistoryImages(gemini, "gemini", KEEP_ONE), 1);
+  assert.deepEqual(gemini, geminiExpected);
+});
+
+test("scan and traversal budgets bound pruning", () => {
+  const f = formats.gemini;
+  const old = f.user(f.image(), f.image("AAEC".repeat(20)), f.image("AA=="));
+  const body = f.body([old, f.reply(), f.user(f.text("now"))]);
+  assert.equal(replaceHistoryImages(body, "gemini", { ...KEEP_ONE, scanMax: 0 }), 0);
+  assert.equal(replaceHistoryImages(body, "gemini", { ...KEEP_ONE, scanMax: 80 }), 1);
+  assert.deepEqual(old.parts, [f.image(), f.text(PLACEHOLDER), f.image("AA==")]);
+  const tooMany = f.body([f.user(f.image()), f.reply(), f.user(...Array(4096).fill(f.text("now")))]);
+  assert.equal(replaceHistoryImages(tooMany, "gemini", KEEP_ONE), 0);
+  assert.deepEqual(tooMany.contents[0].parts[0], f.image());
+});

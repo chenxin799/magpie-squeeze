@@ -1,0 +1,66 @@
+{
+  "name": "magpie-squeeze",
+  "version": "0.3.0",
+  "description": "Compress repeated context and uploaded images at the magpie gateway.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chenxin799/magpie-squeeze.git"
+  },
+  "homepage": "https://github.com/chenxin799/magpie-squeeze#readme",
+  "bugs": {
+    "url": "https://github.com/chenxin799/magpie-squeeze/issues"
+  },
+  "files": [
+    "squeeze.middleware.js",
+    "squeeze.hooks.js",
+    "squeeze.images.js",
+    "squeeze.history.js",
+    "README.md"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "middleware",
+    "context",
+    "compression"
+  ],
+  "dependencies": {
+    "sharp": "^0.33.5 || ^0.34.0"
+  },
+  "magpie": {
+    "middleware": "./squeeze.middleware.js",
+    "hooks": "./squeeze.hooks.js",
+    "options": {
+      "gatewayTimeoutMs": 3000,
+      "maxEdge": 1568,
+      "quality": 82,
+      "minBytes": 65536,
+      "keepPng": true,
+      "losslessScreenshots": true,
+      "bppScreenshotMax": 0.5,
+      "maxScreenshotPixels": 16000000,
+      "alphaFlatten": false,
+      "alphaBg": "#ffffff",
+      "selfTimeoutMs": 2500,
+      "dedupeMin": 512,
+      "truncateToolAbove": 24000,
+      "trim": "head-tail",
+      "head": 9000,
+      "tail": 3000,
+      "imageDedupe": true,
+      "historyTrim": false,
+      "historyImageKeepTurns": 0,
+      "historyImagePlaceholder": "text",
+      "cacheControl": "auto",
+      "scanMax": 8388608,
+      "debug": false,
+      "toolDelta": true
+    },
+    "summary": {
+      "zh": "压缩重复上下文与上传图片，让对话上下文积累变慢。",
+      "en": "Shrink repeated context and uploaded images so conversations grow slower."
+    }
+  }
+}
