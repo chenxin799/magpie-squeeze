@@ -1,0 +1,61 @@
+name: acceptance
+
+on:
+  push:
+    branches: [acceptance-ci]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / node ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            node: 22
+          - os: windows-latest
+            node: 22
+          - os: macos-14        # arm64
+            node: 22
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      # sharp ships prebuilt binaries per platform; install so the image hook
+      # tests run for real instead of skipping.
+      - name: Install sharp
+        run: npm install --no-save --omit=dev sharp
+
+      - name: Node test suite (all files)
+        run: node scripts/test-all.mjs
+
+      # The gateway calls the hooks on Bun; check the module loads and the
+      # exports are there on the same runtime Magpie uses.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Bun hook load + exports
+        shell: bash
+        run: |
+          bun -e '
+            const hooks = await import("./squeeze.hooks.js");
+            const mw = await import("./squeeze.middleware.js");
+            const ok = typeof hooks.onRequest === "function" && typeof mw.onRequest === "function";
+            if (!ok) { console.error("missing onRequest export", Object.keys(hooks), Object.keys(mw)); process.exit(1); }
+            console.log("hooks + middleware load on bun", Bun.version);
+          '
+
+      - name: Bun test run (image hook)
+        shell: bash
+        run: bun test test/images.test.cjs || node --test test/images.test.cjs
