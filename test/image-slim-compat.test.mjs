@@ -25,7 +25,7 @@ const responses = {
   slim: mb => `[${mb} MB image left out here: omitted]`,
 };
 
-test("historyImagePlaceholder defaults to the Chinese text and stays off unless opted in", () => {
+test("historyImagePlaceholder defaults to neutral English text and stays off unless opted in", () => {
   const f = responses;
   const build = () => f.body([
     f.user(f.image(BIG)), f.reply(), f.user(f.text("now")),
@@ -33,7 +33,7 @@ test("historyImagePlaceholder defaults to the Chinese text and stays off unless 
   for (const value of [undefined, null, "text", "IMAGE-SLIM", "image_slim", true, 1]) {
     const body = build();
     assert.equal(replaceHistoryImages(body, "responses", { ...KEEP_ONE, historyImagePlaceholder: value }), 1);
-    assert.deepEqual(body.input[0].content[0], f.text("[历史图片，已省略]"));
+    assert.deepEqual(body.input[0].content[0], f.text("[historical image omitted]"));
   }
   // Opt-in is meaningless without a retained window: replacement stays disabled at the default 0.
   const body = build();
@@ -70,7 +70,7 @@ test("the bridge slot is recognised only as a whole block, never as a fragment",
   assert.equal(isImageSlimPlaceholder("x[0.01 MB image left out here: omitted]"), false);
   assert.equal(isImageSlimPlaceholder("[0.01 MB image left out here: omitted]\n"), false);
   assert.equal(isImageSlimPlaceholder("[0.01 MB image left out here: omitted]]"), false);
-  assert.equal(isImageSlimPlaceholder("[历史图片，已省略]"), false);
+  assert.equal(isImageSlimPlaceholder("[historical image omitted]"), false);
   assert.equal(isImagePlaceholder("prefix [0.01 MB image left out here: omitted]"), false);
   assert.equal(isImagePlaceholder("[0.01 MB image left out here: omitted]"), true);
 });
@@ -103,8 +103,8 @@ test("non-Responses protocols never get the bridge wording", () => {
     const body = f.body([f.row(f.image()), f.reply(), f.row(f.image())]);
     assert.equal(replaceHistoryImages(body, protocol, SLIM), 1);
     const items = Object.values(body)[0];
-    assert.deepEqual(items[0].content ? items[0].content[0] : items[0].parts[0], f.text("[历史图片，已省略]"));
-    assert.equal(isImageSlimPlaceholder("[历史图片，已省略]"), false);
+    assert.deepEqual(items[0].content ? items[0].content[0] : items[0].parts[0], f.text("[historical image omitted]"));
+    assert.equal(isImageSlimPlaceholder("[historical image omitted]"), false);
   }
 });
 
@@ -149,7 +149,7 @@ test("existing safeguards still apply in image-slim mode", () => {
   // An unknown legacy locator pins nothing and blocks the whole request.
   const legacyMarker = f.body([
     f.user(f.image(BIG)), f.reply(),
-    { ...f.output("call-c", f.text("[重复图片，已省略]"), f.image(BIG)) },
+    { ...f.output("call-c", f.text("[duplicate image omitted]"), f.image(BIG)) },
     f.reply(), f.user(f.text("now")),
   ]);
   const beforeLegacy = structuredClone(legacyMarker);

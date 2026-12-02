@@ -18,6 +18,11 @@ const CODEC = "sharp-v3/" + (sharp ? sharp.versions.sharp + "/" + sharp.versions
 const CACHE = join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "magpie-squeeze", "img-v3");
 const CACHE_SLOTS = 64;
 const MAX_CACHED_BYTES = 1024 * 1024;
+// A successful encode that did not reach the 5% saving threshold leaves the request untouched. That
+// decision is deterministic for a given original, MIME, recipe and encoder build, so remember it and
+// do not re-encode the same image on later requests or after a host restart. Only the verdict and the
+// keys are persisted (see loadDecision/storeDecision); the original image is never written to disk.
+const DECISION_SUFFIX = ".none";
 // Within one request the same original can appear more than once (imageDedupe off, or a duplicate in a
 // different detail group whose omission would not have paid for itself). Each occurrence otherwise
 // re-enters shrink(): re-decodes base64, re-scans PNG/GIF metadata, re-reads the disk cache, and — when
@@ -33,13 +38,25 @@ function bytesOf(b64) {
   return Math.floor(b64.length * 3 / 4) - (b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0);
 }
 
-function cacheKey(data, mime, o) {
+function recipeSettings(mime, o) {
   // Every option that can change the encoder output for a given input must be in the key, or two
-  // different recipes would share (and poison) one cache slot.
-  const settings = JSON.stringify([CODEC, mime, o.maxEdge, o.quality, !!o.keepPng,
+  // different recipes would share (and poison) one cache slot. The cached verdict is only reused when
+  // the separately computed recipe (which mode is selected) is identical too.
+  return JSON.stringify([CODEC, mime, o.maxEdge, o.quality, !!o.keepPng,
     !!o.losslessScreenshots, Number(o.bppScreenshotMax), Number(o.maxScreenshotPixels),
     !!o.alphaFlatten, String(o.alphaBg)]);
-  return createHash("sha256").update(settings).update("\0").update(data).digest("hex");
+}
+
+function cacheKey(data, mime, o) {
+  return createHash("sha256").update(recipeSettings(mime, o)).update("\0").update(data).digest("hex");
+}
+
+// The planner hands over a MIME the planner validated, but a cached verdict must still bind to the
+// normalised MIME that the decision used, so a differently-spelled alias cannot share it.
+function decisionKey(key, mime, inputBytes, recipe) {
+  return createHash("sha256").update("none\0").update(key).update("\0")
+    .update(mime.toLowerCase()).update("\0").update(String(recipe)).update("\0")
+    .update(String(inputBytes)).digest("hex");
 }
 
 const ALPHA_BG = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i;
@@ -55,6 +72,53 @@ async function loadCached(file, key, mime, inputBytes, signal) {
     // Missing, unreadable or partial entries are misses.
   }
   return null;
+}
+
+// Verdict record: { v: 1, dkey, key, mime, recipe, bytes, at }. It binds the decision to the exact
+// original (via the compression key), the normalised MIME, the recipe settings and the input size, so
+// any result-affecting option change or encoder-version change makes it a miss and forces a fresh
+// attempt. It expires after DECISION_TTL_MS so a silent encoder behaviour change cannot pin a stale
+// verdict forever. No image bytes are stored.
+const DECISION_VERSION = 1;
+const DECISION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+async function loadDecision(file, dkey, key, mime, recipe, inputBytes, signal) {
+  try {
+    const rec = JSON.parse(await fs.readFile(file, { encoding: "utf8", signal }));
+    // A verdict for a different original, MIME, recipe or size is a miss: never reuse it.
+    if (rec && rec.v === DECISION_VERSION && rec.dkey === dkey && rec.key === key
+      && rec.mime === mime.toLowerCase() && rec.recipe === recipe && rec.bytes === inputBytes
+      && Number.isFinite(rec.at) && Date.now() - rec.at < DECISION_TTL_MS) return true;
+  } catch {
+    // Missing, unreadable, truncated or corrupted entries are misses; they must never block encoding.
+  }
+  return false;
+}
+
+async function storeDecision(file, dkey, key, mime, recipe, inputBytes, request) {
+  let tmp;
+  try {
+    await fs.mkdir(CACHE, { recursive: true });
+    if (!request.live()) return;
+    const rec = {
+      v: DECISION_VERSION, dkey, key, mime: mime.toLowerCase(), recipe, bytes: inputBytes, at: Date.now()
+    };
+    // A dedicated file per decision; concurrent writers to the same original publish the same verdict.
+    tmp = file + "." + randomUUID() + ".tmp";
+    await fs.writeFile(tmp, JSON.stringify(rec), { signal: request.signal, flag: "wx" });
+    if (!request.live()) return;
+    await fs.rename(tmp, file);
+    tmp = undefined;
+  } catch {
+    // A read-only or full cache must not fail the request; the image simply stays as it is.
+  } finally {
+    if (tmp) await fs.unlink(tmp).catch(() => {});
+  }
+}
+
+// One stable file name per decision key, in the same directory and slot layout as the image cache.
+function decisionFile(dkey) {
+  return join(CACHE, parseInt(dkey.slice(0, 2), 16) % CACHE_SLOTS + DECISION_SUFFIX);
 }
 
 async function storeCached(file, rec, request) {
@@ -172,11 +236,27 @@ async function shrink(data, mime, inputBytes, o, request, inputKey) {
   const key = cacheKey(data, mime, o);
   const bucket = parseInt(key.slice(0, 2), 16) % CACHE_SLOTS;
   const file = join(CACHE, bucket + ".json");
+  // The positive cache is checked first, exactly as before: a cache hit takes the same single disk read
+  // it always did, so the success path does not regress.
   const cached = await loadCached(file, key, outputMime, inputBytes, request.signal);
   if (!request.live() || cached) {
     if (cached && inputKey) request.memo?.put(inputKey, mime, cached); // skip the disk re-read for a repeat
     return cached;
   }
+
+  // A previously recorded "no benefit" verdict is only valid for the same original, normalised MIME,
+  // recipe and input size. It skips the encoder entirely: the original is kept, so there is nothing to
+  // reuse except the decision itself. Only a completed encode that missed the 5% threshold writes it.
+  const recipe = mode + "|" + recipeSettings(mime, o);
+  const dkey = decisionKey(key, mime, inputBytes, recipe);
+  const dfile = decisionFile(dkey);
+  if (!request.live()) return null;
+  if (await loadDecision(dfile, dkey, key, mime, recipe, inputBytes, request.signal)) {
+    if (inputKey) request.memo?.put(inputKey, mime, null);
+    return null;
+  }
+  // An aborted decision read must not start an encode with no time left.
+  if (!request.live()) return null;
 
   // libvips has whole-second granularity; the caller also gates writes at the actual deadline.
   const seconds = Math.max(1, Math.min(3600, Math.ceil((request.until - performance.now()) / 1000)));
@@ -198,9 +278,18 @@ async function shrink(data, mime, inputBytes, o, request, inputKey) {
     out = await resize(p).jpeg({ quality: o.quality, mozjpeg: true }).timeout({ seconds }).toBuffer();
   }
 
-  if (!request.live() || out.length >= inputBytes * 0.95) {
-    // No-growth (out is still usable, so it is safe to reuse) or the deadline passed (not reusable).
-    if (inputKey) request.memo?.put(inputKey, mime, out.length >= inputBytes * 0.95 ? null : undefined);
+  if (!request.live()) {
+    // The deadline or a cancellation cut the encode short: do not remember this outcome, so a later
+    // request with enough budget can try again instead of inheriting a bogus verdict.
+    if (inputKey) request.memo?.put(inputKey, mime, undefined);
+    return null;
+  }
+  if (out.length >= inputBytes * 0.95) {
+    // The encode completed but did not reach the 5% saving threshold. The original is kept; record the
+    // deterministic verdict so the same image is not decoded and encoded again on later requests. The
+    // verdict is keyed by the original + MIME + recipe + size; any influencing option change misses it.
+    await storeDecision(dfile, dkey, key, mime, recipe, inputBytes, request);
+    if (inputKey) request.memo?.put(inputKey, mime, null);
     return null;
   }
   const rec = { key, mime: outputMime, b64: out.toString("base64"), bytes: out.length };

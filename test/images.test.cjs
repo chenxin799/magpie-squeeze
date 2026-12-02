@@ -19,6 +19,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { spawn } = require("node:child_process");
 const { pathToFileURL } = require("node:url");
 
 // Resolve modules to file URLs so the import works no matter how this test path is spelled (and does
@@ -184,7 +185,7 @@ test("planner: same-message duplicate becomes a placeholder pointing at the reta
   assert.equal(content[0].type, "image", "the first copy is retained");
   assert.equal(content[1].type, "text");
   assert.equal(isImagePlaceholder(content[1].text), true);
-  assert.match(content[1].text, /本条消息内容块 1 的图片/);
+  assert.match(content[1].text, /original: this message content block 1, same image/);
 });
 
 test("planner: cross-message duplicate references the retained history block, leaving history untouched", async () => {
@@ -199,7 +200,7 @@ test("planner: cross-message duplicate references the retained history block, le
   const historyBefore = JSON.stringify(body.messages[0]);
   const count = omitDuplicates(planImages(body, "anthropic", {}));
   assert.equal(count, 1);
-  assert.match(body.messages[1].content[0].text, /消息 1 内容块 1 的图片/);
+  assert.match(body.messages[1].content[0].text, /original: message 1 content block 1, same image/);
   assert.equal(JSON.stringify(body.messages[0]), historyBefore, "history must stay byte-identical");
 });
 
@@ -482,4 +483,354 @@ test("hook: distinct originals are never conflated by the reuse memo", async (t)
   await runHook(body, "anthropic", { imageDedupe: false, minBytes: 1, maxEdge: 120, quality: 80 });
   const [outA, outB] = body.messages[0].content.map((blk) => blk.source.data);
   assert.notEqual(outA, outB, "two different inputs must produce two different outputs");
+});
+
+
+// ---------------------------------------------------------------------------------------------
+// No-benefit decision cache (squeeze.hooks.js). A completed encode that misses the 5% threshold is a
+// deterministic "keep the original" verdict. It must survive across requests and process restarts so
+// the same image is not encoded again, while any influencing option change, an aborted encode or a
+// malformed cache entry must allow a fresh attempt. Assertions count real sharp toBuffer() calls or
+// inspect the recorded verdict files, never wall-clock time. Every case starts from an empty cache.
+// ---------------------------------------------------------------------------------------------
+
+const CHILD = path.join(__dirname, "..", "test-support", "image-nobenefit-child.mjs");
+// The hook reads XDG_CACHE_HOME (set to tempCacheDir above) when imported, so this is its cache dir.
+const HOOK_CACHE = path.join(tempCacheDir, "magpie-squeeze", "img-v3");
+
+// A reproducible 2880x1800 reviewer-sized PNG that re-encodes LARGER than the original in every mode:
+// flat screenshot-like panels make the source tiny, while a full PNG re-encode of the raw pixels does
+// not compress anywhere near it. Built with the real sharp, so the ratio cannot drift with a stub.
+async function makeNoBenefitScreenshot(sharp, seed) {
+  const w = 2880, h = 1800;
+  const raw = Buffer.alloc(w * h * 3);
+  const s = seed || 0;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 3;
+      let v = 248;
+      if ((y % 24) < 14 && (x * 7 + y * 13 + s * 29) % 97 < 40) v = 38;
+      else if (x > w * 0.75 && y > h * 0.6 && ((x + y + s) % 64) < 32) v = 120;
+      raw[i] = v; raw[i + 1] = v; raw[i + 2] = v === 248 ? 250 : v;
+    }
+  }
+  const png = await sharp(raw, { raw: { width: w, height: h, channels: 3 } })
+    .png({ palette: true, compressionLevel: 9, adaptiveFiltering: true }).toBuffer();
+  // Prove the fixture really is no-benefit before relying on it: a real re-encode must not save 5%.
+  const probe = await sharp(png, { failOn: "none" })
+    .png({ compressionLevel: 9, adaptiveFiltering: true }).keepMetadata().toBuffer();
+  assert.ok(probe.length >= png.length * 0.95,
+    `fixture must not benefit from re-encoding (${png.length} -> ${probe.length})`);
+  return png;
+}
+
+function clearHookCache() {
+  fs.rmSync(HOOK_CACHE, { recursive: true, force: true });
+}
+
+// Verdict files are named <slot>.none in the same slot layout as the positive image cache.
+function decisionFiles() {
+  if (!fs.existsSync(HOOK_CACHE)) return [];
+  return fs.readdirSync(HOOK_CACHE).filter((f) => f.endsWith(".none")).map((f) => path.join(HOOK_CACHE, f));
+}
+
+// Run the hook in a fresh Node process against the same XDG_CACHE_HOME and report its encode count.
+// This is the Bun/host-restart simulation: a new module graph with the on-disk state preserved. The
+// PNG is handed over as a file (not on stdin) so the child can report a clean exit code.
+function runInChild(png, options, abortAfterMs, mime) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "squeeze-nobenefit-"));
+  const pngPath = path.join(dir, "fixture.png");
+  fs.writeFileSync(pngPath, png);
+  return new Promise((resolve, reject) => {
+    const argv = [CHILD, HOOKS, pngPath, JSON.stringify(options)];
+    if (abortAfterMs !== undefined || mime) argv.push(abortAfterMs === undefined ? "-" : String(abortAfterMs), mime || "image/png");
+    const child = spawn(process.execPath, argv, {
+      env: { ...process.env, XDG_CACHE_HOME: tempCacheDir },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "", err = "";
+    child.stdout.on("data", (d) => { out += d; });
+    child.stderr.on("data", (d) => { err += d; });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      fs.rmSync(dir, { recursive: true, force: true });
+      if (code !== 0) return reject(new Error(`child exited ${code}: ${err}`));
+      try { resolve(JSON.parse(out)); } catch { reject(new Error(`bad child output: ${out}\n${err}`)); }
+    });
+  });
+}
+
+// One in-process request; returns what the hook returned and how many encodes it performed.
+async function encodeCountFor(sharp, image, options, signal, mime) {
+  const counter = countEncodes(sharp);
+  try {
+    const body = wrap("anthropic", [mkImage("anthropic", b64(image), mime || "image/png")]);
+    const run = await runHook(body, "anthropic", options, signal);
+    return { encodes: counter.count, returned: run.returned, data: readImage("anthropic", body).data };
+  } finally {
+    counter.restore();
+  }
+}
+
+test("hook: a no-benefit PNG is encoded once, then reused across requests and a process restart", async (t) => {
+  const sharp = await getSharp();
+  if (!sharp) return t.skip("sharp not installed");
+  const png = await makeNoBenefitScreenshot(sharp, 0);
+  clearHookCache();
+  const options = { minBytes: 1, selfTimeoutMs: 30000 };
+
+  // 1) The first request must actually encode and then keep the original bytes.
+  const first = await encodeCountFor(sharp, png, options);
+  assert.ok(first.encodes >= 1, `first request must encode, saw ${first.encodes}`);
+  assert.equal(first.returned, undefined, "a no-benefit image leaves the request unchanged");
+  assert.equal(first.data, b64(png), "the original PNG bytes are kept");
+
+  // The disk record is a small verdict with keys only — never the image.
+  const files = decisionFiles();
+  assert.equal(files.length, 1, `expected exactly one verdict file, saw ${files.length}`);
+  const verdict = JSON.parse(fs.readFileSync(files[0], "utf8"));
+  assert.equal(verdict.v, 1);
+  assert.equal(typeof verdict.dkey, "string");
+  assert.equal(typeof verdict.key, "string");
+  assert.equal(verdict.bytes, png.length);
+  const text = JSON.stringify(verdict);
+  assert.equal(text.includes(b64(png).slice(0, 64)), false, "verdict must not embed the image");
+  assert.ok(text.length < 2048, `verdict must stay a small record, was ${text.length}`);
+
+  // 2) A second request for the same image in the same process must not encode again.
+  const second = await encodeCountFor(sharp, png, options);
+  assert.equal(second.encodes, 0, `second request must not encode, saw ${second.encodes}`);
+  assert.equal(second.returned, undefined);
+  assert.equal(second.data, b64(png));
+
+  // 3) A fresh process with the same cache home must also reuse the verdict and not encode.
+  const childFirst = await runInChild(png, options);
+  assert.equal(childFirst.encodes, 0, `restart must reuse the verdict, saw ${childFirst.encodes}`);
+  assert.equal(childFirst.changed, false);
+  assert.equal(childFirst.returned, "undefined");
+  const childSecond = await runInChild(png, options);
+  assert.equal(childSecond.encodes, 0, `second restart must not encode, saw ${childSecond.encodes}`);
+
+  // 4) A changed result-affecting parameter selects a different recipe: the encoder must run again.
+  const changed = await encodeCountFor(sharp, png, { minBytes: 1, selfTimeoutMs: 30000, quality: 40 });
+  assert.ok(changed.encodes >= 1, `a changed recipe must re-encode, saw ${changed.encodes}`);
+});
+
+test("hook: a no-benefit verdict is bound to the original, MIME, recipe and size", async (t) => {
+  const sharp = await getSharp();
+  if (!sharp) return t.skip("sharp not installed");
+  const png = await makeNoBenefitScreenshot(sharp, 0);
+  clearHookCache();
+  const options = { minBytes: 1, selfTimeoutMs: 30000 };
+
+  await encodeCountFor(sharp, png, options);
+  assert.equal(decisionFiles().length, 1);
+
+  // Different original bytes: the verdict must not short-circuit this encode.
+  const other = await makeNoBenefitScreenshot(sharp, 1);
+  assert.notEqual(other.toString("base64"), png.toString("base64"));
+  const otherRun = await encodeCountFor(sharp, other, options);
+  assert.ok(otherRun.encodes >= 1, "a different original must be encoded on its own");
+  assert.equal(decisionFiles().length, 2);
+
+  // Different MIME for the same bytes (a PNG claimed as JPEG) is a different recipe and must encode.
+  // (The bytes are not a JPEG, so the encoder rejects them; the point is only that the verdict is not
+  // consulted for a different MIME.)
+  const counter = countEncodes(sharp);
+  let mimeRun, mimeBody;
+  try {
+    mimeBody = wrap("anthropic", [mkImage("anthropic", b64(png), "image/jpeg")]);
+    mimeRun = await runHook(mimeBody, "anthropic", options);
+  } finally {
+    counter.restore();
+  }
+  assert.equal(mimeRun.returned, undefined, "an invalid image must not rewrite the request");
+  assert.equal(readImage("anthropic", mimeBody).data, b64(png));
+});
+
+test("hook: changing any result-affecting option allows a fresh attempt", async (t) => {
+  const sharp = await getSharp();
+  if (!sharp) return t.skip("sharp not installed");
+  const png = await makeNoBenefitScreenshot(sharp, 0);
+  const base = { minBytes: 1, selfTimeoutMs: 30000, maxEdge: 800, keepPng: true, quality: 82 };
+  const variants = [
+    { ...base, maxEdge: 801 },
+    { ...base, keepPng: false },
+    { ...base, quality: 40 },
+    { ...base, losslessScreenshots: false },
+    { ...base, bppScreenshotMax: 0.4 },
+    { ...base, maxScreenshotPixels: 4000000 },
+    { ...base, alphaFlatten: true, alphaBg: "#000000" },
+  ];
+
+  // Seed the verdict for the base recipe and confirm it suppresses the encode.
+  clearHookCache();
+  assert.ok((await encodeCountFor(sharp, png, base)).encodes >= 1);
+  assert.equal((await encodeCountFor(sharp, png, base)).encodes, 0);
+
+  for (const options of variants) {
+    const run = await encodeCountFor(sharp, png, options);
+    assert.ok(run.encodes >= 1, `changed option ${JSON.stringify(options)} must re-encode, saw ${run.encodes}`);
+  }
+});
+
+test("hook: an aborted or timed-out encode does not leave a no-benefit verdict", async (t) => {
+  const sharp = await getSharp();
+  if (!sharp) return t.skip("sharp not installed");
+  const png = await makeNoBenefitScreenshot(sharp, 0);
+  const options = { minBytes: 1, selfTimeoutMs: 30000 };
+
+  // A signal already aborted before the request starts: the hook bails out without encoding.
+  clearHookCache();
+  const pre = new AbortController();
+  pre.abort();
+  const aborted = await encodeCountFor(sharp, png, options, pre.signal);
+  assert.equal(aborted.encodes, 0, "an aborted request must not encode");
+  assert.equal(decisionFiles().length, 0, "an aborted request must not record a verdict");
+
+  // A deadline that fires while the encoder runs: the encode starts but is cut short. The hook must
+  // not treat the partial/interrupted result as "no benefit", so a later request still encodes.
+  const timed = await encodeCountFor(sharp, png, { minBytes: 1, selfTimeoutMs: 1 });
+  assert.equal(decisionFiles().length, 0, `a timed-out attempt must not record a verdict (encodes=${timed.encodes})`);
+
+  // With time again, the same image is encoded (no bogus verdict suppressed it).
+  const again = await encodeCountFor(sharp, png, options);
+  assert.ok(again.encodes >= 1, "a later request with budget must retry the encode");
+});
+
+test("hook: an encoder exception leaves no verdict, so a later request retries", async (t) => {
+  const sharp = await getSharp();
+  if (!sharp) return t.skip("sharp not installed");
+  const png = await makeNoBenefitScreenshot(sharp, 0);
+  const options = { minBytes: 1, selfTimeoutMs: 30000 };
+  clearHookCache();
+
+  // Make the actual encode call (the PNG paths end in one sharp toBuffer) throw once, then restore.
+  const proto = Object.getPrototypeOf(sharp(Buffer.from([1, 2, 3])));
+  const original = proto.toBuffer;
+  let thrown = 0;
+  proto.toBuffer = function (...args) {
+    if (!thrown) { thrown++; throw new Error("simulated encoder failure"); }
+    return original.apply(this, args);
+  };
+  try {
+    const body = wrap("anthropic", [mkImage("anthropic", b64(png), "image/png")]);
+    const run = await runHook(body, "anthropic", options);
+    assert.equal(run.returned, undefined, "a failed encode must leave the request unchanged");
+    assert.equal(readImage("anthropic", body).data, b64(png));
+  } finally {
+    proto.toBuffer = original;
+  }
+  assert.equal(thrown, 1, "the failure path must have been exercised");
+  assert.equal(decisionFiles().length, 0, "an encoder exception must not record a verdict");
+
+  // The same image succeeds on the next request and only then writes the verdict.
+  const retry = await encodeCountFor(sharp, png, options);
+  assert.ok(retry.encodes >= 1, "a later request must retry the encode");
+  assert.equal(decisionFiles().length, 1, "the successful no-benefit encode records the verdict");
+});
+
+test("hook: unsupported, invalid and under-minBytes images never record a verdict", async (t) => {
+  const sharp = await getSharp();
+  if (!sharp) return t.skip("sharp not installed");
+  clearHookCache();
+
+  // WebP passes through without decoding, so no verdict is warranted.
+  const webp = await makeSource(sharp, { format: "webp", width: 240, height: 180 });
+  await encodeCountFor(sharp, webp, { minBytes: 1 }, undefined, "image/webp");
+  assert.equal(decisionFiles().length, 0, "WebP pass-through must not record a verdict");
+
+  // Garbage claimed as PNG fails to decode: not a no-benefit result.
+  const junk = Buffer.alloc(4096, 0x41);
+  await encodeCountFor(sharp, junk, { minBytes: 1 });
+  assert.equal(decisionFiles().length, 0, "an undecodable image must not record a verdict");
+
+  // An image under minBytes never reaches the encoder.
+  const png = await makeNoBenefitScreenshot(sharp, 0);
+  await encodeCountFor(sharp, png, { minBytes: png.length + 1 });
+  assert.equal(decisionFiles().length, 0, "an image under minBytes must not record a verdict");
+});
+
+test("hook: a corrupted or wrong verdict file is a safe miss and never blocks encoding", async (t) => {
+  const sharp = await getSharp();
+  if (!sharp) return t.skip("sharp not installed");
+  const png = await makeNoBenefitScreenshot(sharp, 0);
+  const options = { minBytes: 1, selfTimeoutMs: 30000 };
+
+  clearHookCache();
+  await encodeCountFor(sharp, png, options);
+  const file = decisionFiles()[0];
+  assert.ok(file, "a verdict should have been written");
+
+  // Truncated JSON: a miss, so the image encodes again and the verdict is repaired.
+  fs.writeFileSync(file, "{not json");
+  assert.ok((await encodeCountFor(sharp, png, options)).encodes >= 1, "truncated verdict must be ignored");
+
+  // A syntactically valid record bound to a DIFFERENT decision key must not suppress this encode.
+  const good = JSON.parse(fs.readFileSync(file, "utf8"));
+  fs.writeFileSync(file, JSON.stringify({ ...good, dkey: "0".repeat(64) }));
+  assert.ok((await encodeCountFor(sharp, png, options)).encodes >= 1, "wrong-key verdict must be ignored");
+
+  // A record whose stored size disagrees with the original must not suppress this encode either.
+  fs.writeFileSync(file, JSON.stringify({ ...good, bytes: good.bytes + 1 }));
+  assert.ok((await encodeCountFor(sharp, png, options)).encodes >= 1, "wrong-size verdict must be ignored");
+
+  // A record past its TTL must not suppress the encode.
+  fs.writeFileSync(file, JSON.stringify({ ...good, at: 0 }));
+  assert.ok((await encodeCountFor(sharp, png, options)).encodes >= 1, "expired verdict must be ignored");
+});
+
+test("hook: an unwritable cache directory still lets the request pass through unchanged", async (t) => {
+  const sharp = await getSharp();
+  if (!sharp) return t.skip("sharp not installed");
+  const png = await makeNoBenefitScreenshot(sharp, 0);
+  clearHookCache();
+
+  // Make the cache root a regular file so mkdir/write fail. The import-time path already points here.
+  fs.mkdirSync(path.dirname(HOOK_CACHE), { recursive: true });
+  fs.writeFileSync(HOOK_CACHE, "not a directory");
+  try {
+    const run = await encodeCountFor(sharp, png, { minBytes: 1, selfTimeoutMs: 30000 });
+    // The encode still happens (no cache read), the original is kept, and no exception escapes.
+    assert.ok(run.encodes >= 1, "the image still encodes when the cache is unwritable");
+    assert.equal(run.returned, undefined);
+    assert.equal(run.data, b64(png));
+  } finally {
+    fs.rmSync(HOOK_CACHE, { force: true });
+  }
+});
+
+test("hook: a positive cache hit is not re-encoded and is unaffected by the verdict cache", async (t) => {
+  const sharp = await getSharp();
+  if (!sharp) return t.skip("sharp not installed");
+  // A noisy JPEG whose re-encode is far below the 5% threshold, so it is stored in the positive cache.
+  const jpg = await makeSource(sharp, { format: "jpeg", quality: 100, width: 800, height: 600 });
+  clearHookCache();
+  const options = { minBytes: 1, selfTimeoutMs: 30000, maxEdge: 200, quality: 80 };
+
+  const firstCounter = countEncodes(sharp);
+  let firstOut;
+  try {
+    const body = wrap("anthropic", [mkImage("anthropic", b64(jpg), "image/jpeg")]);
+    const run = await runHook(body, "anthropic", options);
+    assert.ok(run.returned && typeof run.returned === "object", "a real saving must rewrite the body");
+    firstOut = readImage("anthropic", body).data;
+    assert.notEqual(firstOut, b64(jpg));
+  } finally {
+    firstCounter.restore();
+  }
+  assert.ok(firstCounter.count >= 1);
+
+  // The positive cache, not a verdict, must serve the repeat without encoding. A second in-process
+  // request also exercises the positive cache path (the first request's memo died with that request).
+  assert.equal(decisionFiles().length, 0, "a beneficial image must not write a no-benefit verdict");
+  const second = await encodeCountFor(sharp, jpg, options, undefined, "image/jpeg");
+  assert.equal(second.encodes, 0, "a positive cache hit must not re-encode");
+  assert.equal(second.data, firstOut, "the cached encoding is reused verbatim");
+
+  // A fresh process must also hit the positive cache: it is the pre-existing disk format and the
+  // verdict work must not have disturbed it.
+  const child = await runInChild(jpg, options, undefined, "image/jpeg");
+  assert.equal(child.encodes, 0, "a restarted process must reuse the positive cache without encoding");
+  assert.equal(child.changed, true, "the cached smaller image is still applied");
 });

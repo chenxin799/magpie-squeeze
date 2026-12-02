@@ -166,7 +166,7 @@ test("byte-identical to @magpie-community/middleware-history-trim on samples bot
   //   - no trailing spaces/tabs at line ends (the reference's trimLineEnds strips them; squeeze does not);
   //   - plain ASCII only, so head-tail does not hit squeeze's JSON-wire gate at a divergence point.
   const atoms = ["a", "b", "abc", "line\n", "xyz"];
-  const MARKER_RE = /\[…|已截断|已省略|与…|与前文重复|与后文重复|重复图片|历史图片|truncated/;
+  const MARKER_RE = /\[…|已截断|已省略|与…|与前文重复|与后文重复|重复图片|历史图片|truncated|lines omitted|chars omitted|duplicate image omitted|historical image omitted/;
   const safe = (text) => !MARKER_RE.test(text) && !/\n{3,}/.test(text) && !/```|~~~/.test(text)
     && !/[ \t](\n|$)/.test(text) && /^[\x00-\x7f]*$/.test(text);
 
@@ -445,6 +445,14 @@ test("foldBlankLines: fenced code blocks are protected, text around them still f
 
 test("foldBlankLines: text carrying squeeze markers is skipped (rebuild safety)", () => {
   for (const marked of [
+    // Current neutral-English markers.
+    "a\n\n\n\nb [... message 2 text 1 lines 3-5 unchanged, 2 lines omitted]\nc",
+    "a\n\n\n\nb\n[duplicate image omitted][original: message 1 content block 2, same image]",
+    "a\n\n\n\nb ...[truncated 99 chars]...",
+    "a\n\n\n\nb [identical to message 2 text 1, 99 chars omitted]",
+    "a\n\n\n\nb [historical image omitted]",
+    "a\n\n\n\nb [0.25 MB image left out here: omitted]",
+    // 0.3.0 Chinese markers still recognised so old rewritten text is never folded.
     "a\n\n\n\nb […消息 2 的文本 1 第 3–5 行未变，已省略 2 行]\nc",
     "a\n\n\n\nb\n[重复图片，已省略][原件见 消息 1 内容块 2 的图片，同一张图]",
     "a\n\n\n\nb […[已截断 99 字符]…]",
@@ -688,7 +696,7 @@ test("onRequest: common case — new user turn, old big tool result in history s
 });
 
 test("onRequest: does not auto-add ANY cache breakpoint after rewriting history", () => {
-  // Anthropic cacheControl defaults to auto. A request with no existing breakpoints normally gets a
+  // cacheControl is opt-in "auto". With it, a request carrying no existing breakpoints normally gets a
   // tool breakpoint (and a message one). When historyTrim rewrote the history, the prefix changed, so
   // BOTH the tool and message breakpoints must be skipped.
   const make = (histText) => ({
@@ -704,14 +712,21 @@ test("onRequest: does not auto-add ANY cache breakpoint after rewriting history"
 
   // Rewritten history -> no breakpoints at all.
   const rewritten = make(LONG);
-  onRequest(rewritten, { protocol: "anthropic", options: { historyTrim: { maxToolLength: 800 } } });
+  onRequest(rewritten, { protocol: "anthropic", options: { historyTrim: { maxToolLength: 800 }, cacheControl: "auto" } });
   assert.equal(rewritten.tools[0].cache_control, undefined, "no tool breakpoint on a rewritten history");
   assert.equal(rewritten.messages[rewritten.messages.length - 1].content[0].cache_control, undefined,
     "no message breakpoint on a rewritten history");
 
   // Control: same shape but the history result is short (nothing rewritten) -> the tool breakpoint IS added.
   const untouched = make("short");
-  onRequest(untouched, { protocol: "anthropic", options: { historyTrim: { maxToolLength: 800 } } });
+  onRequest(untouched, { protocol: "anthropic", options: { historyTrim: { maxToolLength: 800 }, cacheControl: "auto" } });
   assert.deepEqual(untouched.tools[0].cache_control, { type: "ephemeral" },
     "tool breakpoint still added when history is untouched");
+
+  // Same untouched history with the default (no cacheControl key) -> nothing is injected.
+  const plain = make("short");
+  onRequest(plain, { protocol: "anthropic", options: { historyTrim: { maxToolLength: 800 } } });
+  assert.equal(plain.tools[0].cache_control, undefined, "default off: no automatic tool breakpoint");
+  assert.equal(plain.messages[plain.messages.length - 1].content[0].cache_control, undefined,
+    "default off: no automatic message breakpoint");
 });

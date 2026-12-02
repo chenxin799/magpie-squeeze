@@ -9,7 +9,10 @@ const KEEP_ONE = { historyImageKeepTurns: 1 };
 // A 1×1 inline PNG and a distinguishable base64 payload for identity comparisons.
 const DATA = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+Xl1sAAAAASUVORK5CYII=";
 const OTHER = "AwQF".repeat(128);
-const PLACEHOLDER = "[历史图片，已省略]";
+const PLACEHOLDER = "[historical image omitted]";
+// 0.3.0 wrote Chinese markers; they must still be recognised and must still resolve their locator.
+const LEGACY_HISTORY = "[历史图片，已省略]";
+const legacyPlaceholder = ref => "[重复图片，已省略][原件见 " + ref + "，同一张图]";
 
 const formats = {
   anthropic: {
@@ -82,7 +85,7 @@ for (const [protocol, f] of Object.entries(formats)) {
     // The Bun stage runs before pruning. It may dedupe against another current copy.
     assert.equal(omitDuplicates(planImages(body, protocol, KEEP_ONE)), 1);
     assert.deepEqual(f.parts(current)[0], f.image());
-    assert.deepEqual(f.parts(current)[1], f.text(imagePlaceholder("本条消息内容块 1 的图片")));
+    assert.deepEqual(f.parts(current)[1], f.text(imagePlaceholder("this message content block 1")));
     assert.equal(replaceHistoryImages(body, protocol, KEEP_ONE), 1);
     assert.equal(omitDuplicates(planImages(body, protocol, KEEP_ONE)), 0);
     assert.deepEqual(f.parts(old)[0], f.text(PLACEHOLDER));
@@ -97,7 +100,7 @@ for (const [protocol, f] of Object.entries(formats)) {
     const options = { historyImageKeepTurns: 2 };
     assert.equal(omitDuplicates(planImages(body, protocol, options)), 1);
     assert.equal(replaceHistoryImages(body, protocol, options), 1);
-    assert.deepEqual(f.parts(current)[0], f.text(imagePlaceholder("消息 3 内容块 1 的图片")));
+    assert.deepEqual(f.parts(current)[0], f.text(imagePlaceholder("message 3 content block 1")));
     assert.deepEqual(f.parts(recent)[0], f.image());
     assert.deepEqual(f.parts(old)[0], f.text(PLACEHOLDER));
   });
@@ -122,7 +125,7 @@ test("Responses-only retention scopes middleware pruning and the shared image pl
       assert.deepEqual(f.parts(current), [f.image()]);
     } else {
       assert.deepEqual(f.parts(old), [f.image()]);
-      assert.deepEqual(f.parts(current), [f.text(imagePlaceholder("消息 1 内容块 1 的图片"))]);
+      assert.deepEqual(f.parts(current), [f.text(imagePlaceholder("message 1 content block 1"))]);
     }
   }
 });
@@ -156,7 +159,7 @@ test("retention is off by default, requires an integer 1–32, and does not depe
   assert.equal(replaceHistoryImages(body, "chat", { ...KEEP_ONE, imageDedupe: false }), 1);
   assert.equal(isHistoryImagePlaceholder(f.parts(old)[0].text), true);
   assert.equal(isImagePlaceholder(f.parts(old)[0].text), true);
-  assert.equal(isHistoryImagePlaceholder(imagePlaceholder("本条消息内容块 1 的图片")), false);
+  assert.equal(isHistoryImagePlaceholder(imagePlaceholder("this message content block 1")), false);
 });
 
 test("merged user rows and tool outputs before a prompt stay within the protected window", () => {
@@ -215,7 +218,7 @@ test("middleware cannot omit the original of a same-message Bun locator after re
   bun[0].put(DATA, "image/png"); // Simulate compression yielding bytes already in retained history.
   assert.equal(replaceHistoryImages(body, "chat", options), 1);
   assert.equal(omitDuplicates(planImages(body, "chat", options)), 0);
-  assert.deepEqual(current.content, [f.image(), f.text(imagePlaceholder("本条消息内容块 1 的图片"))]);
+  assert.deepEqual(current.content, [f.image(), f.text(imagePlaceholder("this message content block 1"))]);
 });
 
 test("an already planned historical locator checks its original at omission time", () => {
@@ -234,18 +237,106 @@ test("known image locators pin old originals, while legacy or unknown locators s
   const f = formats.anthropic;
   const output = f.output("call", f.image());
   const old = f.user(f.image(OTHER));
-  const marker = f.text(imagePlaceholder("消息 3 内容块 1/1 的图片"));
+  const marker = f.text(imagePlaceholder("message 3 content block 1/1"));
   const current = f.user(marker);
   const body = f.body([old, f.reply(), output, f.reply(), current]);
   assert.equal(replaceHistoryImages(body, "anthropic", KEEP_ONE), 1);
   assert.deepEqual(f.outputParts(output)[0], f.image());
   assert.deepEqual(current.content[0], marker);
 
-  for (const malformed of ["[重复图片，已省略]", imagePlaceholder("unknown locator")]) {
+  for (const malformed of ["[duplicate image omitted]", imagePlaceholder("unknown locator")]) {
     const legacy = f.body([f.user(f.image()), f.reply(), f.output("call", f.text(malformed)), f.reply(), f.user(f.text("now"))]);
     const before = structuredClone(legacy);
     assert.equal(replaceHistoryImages(legacy, "anthropic", KEEP_ONE), 0);
     assert.deepEqual(legacy, before);
+  }
+});
+
+test("0.3.0 Chinese markers are still recognised and still pin their locator", () => {
+  const f = formats.anthropic;
+  // A legacy history placeholder in the current turn is recognised and left exactly as it is; the
+  // older real image before it is still eligible for pruning on its own.
+  assert.equal(isHistoryImagePlaceholder(LEGACY_HISTORY), true);
+  assert.equal(isImagePlaceholder(LEGACY_HISTORY), true);
+  const pruned = f.body([f.user(f.image()), f.reply(), f.user(f.text(LEGACY_HISTORY))]);
+  assert.equal(replaceHistoryImages(pruned, "anthropic", KEEP_ONE), 1);
+  assert.deepEqual(pruned.messages[2].content[0], f.text(LEGACY_HISTORY), "legacy marker untouched");
+
+  // A legacy duplicate locator still pins the retained original it names (message 3, block 1/1).
+  const output = f.output("call", f.image());
+  const old = f.user(f.image(OTHER));
+  const marker = f.text(legacyPlaceholder("消息 3 内容块 1/1 的图片"));
+  const body = f.body([old, f.reply(), output, f.reply(), f.user(marker)]);
+  assert.equal(replaceHistoryImages(body, "anthropic", KEEP_ONE), 1);
+  assert.deepEqual(f.outputParts(output)[0], f.image());
+  assert.deepEqual(body.messages[4].content[0], marker);
+  // The cleanup pass leaves the legacy marker untouched and does not re-omit its original.
+  assert.equal(omitDuplicates(planImages(body, "anthropic", KEEP_ONE)), 0);
+});
+
+test("text markers written by the middleware are neutral English too", () => {
+  // Exact duplicate.
+  const big = Array.from({ length: 200 }, (_, i) => `L${i} ${"a".repeat(40)}`).join("\n");
+  const exact = { messages: [
+    { role: "user", content: "go" },
+    { role: "assistant", content: [{ type: "tool_use", id: "a", name: "t", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "a", content: big }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "b", name: "t", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "b", content: big }] },
+  ] };
+  onRequest(exact, { protocol: "anthropic", options: { toolDedupe: true } });
+  const dup = exact.messages[4].content[0].content;
+  assert.ok(/^[\x20-\x7e]*$/.test(dup), `duplicate marker ASCII: ${dup}`);
+  assert.match(dup, /^\[identical to message \d+ text \d+, \d+ chars omitted\]$/);
+
+  // Head/tail truncation.
+  const long = "A".repeat(40000);
+  const cut = { messages: [
+    { role: "user", content: "go" },
+    { role: "assistant", content: [{ type: "tool_use", id: "b", name: "t", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "b", content: long }] },
+  ] };
+  onRequest(cut, { protocol: "anthropic", options: { truncateToolText: true, head: 9000, tail: 3000 } });
+  const out = cut.messages[2].content[0].content;
+  assert.ok(/^[\x20-\x7e\n]*$/.test(out), "truncation marker ASCII");
+  assert.match(out, /\n\.\.\.\[truncated \d+ chars\]\.\.\.\n/);
+
+  // Line delta (multi-hunk) over a changed line.
+  const hist = Array.from({ length: 300 }, (_, i) => `row ${i} ${"x".repeat(30)}`).join("\n");
+  const near = hist.replace("row 150", "row 150 CHANGED");
+  const deltaBody = { messages: [
+    { role: "user", content: "go" },
+    { role: "assistant", content: [{ type: "tool_use", id: "a", name: "t", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "a", content: hist }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "b", name: "t", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "b", content: near }] },
+  ] };
+  onRequest(deltaBody, { protocol: "anthropic", options: { toolDedupe: true, dedupeMin: 50 } });
+  const got = deltaBody.messages[4].content[0].content;
+  assert.ok(/^[\x20-\x7e\n]*$/.test(got), "delta marker ASCII");
+  assert.match(got, /(?:\[\.\.\. message \d+ text \d+ lines \d+-\d+ unchanged, \d+ lines omitted|\[leading \d+ chars repeated from message \d+ text \d+, omitted|\[trailing \d+ chars repeated from message \d+ text \d+, omitted)/);
+});
+
+test("every generated marker is neutral ASCII English", () => {
+  for (const [protocol, f] of Object.entries(formats)) {
+    const old = f.user(f.image());
+    const current = f.user(f.image(), f.image());
+    const body = f.body([old, f.reply(), current]);
+    omitDuplicates(planImages(body, protocol, KEEP_ONE));
+    replaceHistoryImages(body, protocol, KEEP_ONE);
+    const texts = [];
+    const rows = Object.values(body)[0];
+    for (const row of rows) {
+      const parts = f.parts(row) || [];
+      for (const part of parts) if (part && typeof part.text === "string") texts.push(part.text);
+      if (row.content && Array.isArray(row.content)) for (const b of row.content) {
+        if (b && b.type === "tool_result" && typeof b.content === "string") texts.push(b.content);
+      }
+    }
+    assert.ok(texts.length > 0, protocol);
+    for (const text of texts) {
+      assert.ok(/^[\x20-\x7e]*$/.test(text), `${protocol}: marker must be ASCII: ${JSON.stringify(text)}`);
+    }
   }
 });
 

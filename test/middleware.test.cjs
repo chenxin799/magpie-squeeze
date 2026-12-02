@@ -77,7 +77,7 @@ test("short ASCII result just over threshold is NOT truncated when bytes would g
   const body = anthWithTool("history", text);
   const before = utf8(JSON.stringify(body));
   // cacheControl off keeps the byte comparison to the truncation decision alone.
-  const { last } = run(body, "anthropic", { head: 9000, tail: 3000, truncateToolAbove: 12020, cacheControl: "off" });
+  const { last } = run(body, "anthropic", { head: 9000, tail: 3000, truncateToolText: true, truncateToolAbove: 12020, cacheControl: "off" });
   const out = last.content[0].content;
   const after = utf8(JSON.stringify(body));
   assert.equal(out, text, "content must be left untouched when truncating would not save bytes");
@@ -88,11 +88,11 @@ test("large ASCII result is truncated and the request shrinks", () => {
   const text = "A".repeat(40000);
   const body = anthWithTool("history", text);
   const before = utf8(JSON.stringify(body));
-  const { last } = run(body, "anthropic", { head: 9000, tail: 3000, truncateToolAbove: 24000, cacheControl: "off" });
+  const { last } = run(body, "anthropic", { head: 9000, tail: 3000, truncateToolText: true, truncateToolAbove: 24000, cacheControl: "off" });
   const out = last.content[0].content;
   const after = utf8(JSON.stringify(body));
   assert.notEqual(out, text);
-  assert.match(out, /已截断 \d+ 字符/);
+  assert.match(out, /truncated \d+ chars/);
   assert.ok(after < before, `request should shrink: ${after} < ${before}`);
   assert.ok(wire(out) < wire(text), "kept text must be shorter in JSON wire bytes than the original");
 });
@@ -118,7 +118,7 @@ test("every accepted truncation strictly shrinks JSON wire bytes (escaping-aware
     };
     onRequest(body, {
       protocol: "anthropic",
-      options: { head: 50 + (seed % 400), tail: 50, truncateToolAbove: 20,
+      options: { head: 50 + (seed % 400), tail: 50, truncateToolText: true, truncateToolAbove: 20,
         trim: seed % 2 ? "smart" : "head-tail" },
     });
     const out = body.messages[2].content[0].content;
@@ -144,7 +144,7 @@ test("chat x*32/33/34 canary: no growth where raw UTF-8 shrank but JSON wire gre
       { role: "tool", tool_call_id: "b", content: x },
     ] };
     const before = utf8(JSON.stringify(body));
-    onRequest(body, { protocol: "chat", options: { truncateToolAbove: 10, head: 1, tail: 1, cacheControl: "off" } });
+    onRequest(body, { protocol: "chat", options: { truncateToolText: true, truncateToolAbove: 10, head: 1, tail: 1, cacheControl: "off" } });
     const after = utf8(JSON.stringify(body));
     return { before, after, out: body.messages[2].content, original: x };
   };
@@ -173,7 +173,7 @@ test("escaping-heavy text still compresses when the wire saving is real", () => 
     ],
   };
   const before = utf8(JSON.stringify(body));
-  onRequest(body, { protocol: "anthropic", options: { head: 500, tail: 200, truncateToolAbove: 1000, cacheControl: "off" } });
+  onRequest(body, { protocol: "anthropic", options: { head: 500, tail: 200, truncateToolText: true, truncateToolAbove: 1000, cacheControl: "off" } });
   const out = body.messages[2].content[0].content;
   const after = utf8(JSON.stringify(body));
   assert.notEqual(out, text, "should truncate");
@@ -193,11 +193,11 @@ test("truncation of a >1M kept head/tail still works (head/tail cancel; not boun
     ],
   };
   const before = utf8(JSON.stringify(body));
-  onRequest(body, { protocol: "anthropic", options: { head: 600000, tail: 600000, truncateToolAbove: 500000, cacheControl: "off" } });
+  onRequest(body, { protocol: "anthropic", options: { head: 600000, tail: 600000, truncateToolText: true, truncateToolAbove: 500000, cacheControl: "off" } });
   const out = body.messages[2].content[0].content;
   const after = utf8(JSON.stringify(body));
   assert.notEqual(out, text, "must truncate despite head+tail > 1M");
-  assert.match(out, /已截断 \d+ 字符/);
+  assert.match(out, /truncated \d+ chars/);
   assert.ok(after < before, `request must shrink: ${after} < ${before}`);
 });
 
@@ -212,10 +212,10 @@ test("smart trim falls back to plain head-tail when the diagnostic form is not w
       { role: "user", content: [{ type: "tool_result", tool_use_id: "b", content: text }] },
     ],
   };
-  onRequest(body, { protocol: "anthropic", options: { trim: "smart", head: 3000, tail: 3000, truncateToolAbove: 1000, cacheControl: "off" } });
+  onRequest(body, { protocol: "anthropic", options: { trim: "smart", head: 3000, tail: 3000, truncateToolText: true, truncateToolAbove: 1000, cacheControl: "off" } });
   const out = body.messages[2].content[0].content;
-  assert.doesNotMatch(out, /行诊断/, "must not use the diagnostic form here");
-  assert.match(out, /已截断/, "must fall back to plain head-tail");
+  assert.doesNotMatch(out, /diagnostic lines matching/, "must not use the diagnostic form here");
+  assert.match(out, /truncated/, "must fall back to plain head-tail");
   assert.ok(wire(out) < wire(text), "result must be smaller than the original");
 });
 
@@ -229,9 +229,9 @@ test("smart trim uses the diagnostic form when it does help", () => {
       { role: "user", content: [{ type: "tool_result", tool_use_id: "b", content: text }] },
     ],
   };
-  onRequest(body, { protocol: "anthropic", options: { trim: "smart", head: 2000, tail: 2000, truncateToolAbove: 1000, cacheControl: "off" } });
+  onRequest(body, { protocol: "anthropic", options: { trim: "smart", head: 2000, tail: 2000, truncateToolText: true, truncateToolAbove: 1000, cacheControl: "off" } });
   const out = body.messages[2].content[0].content;
-  assert.match(out, /行诊断/, "diagnostic form should be used when it shortens");
+  assert.match(out, /diagnostic lines matching/, "diagnostic form should be used when it shortens");
   assert.ok(wire(out) < wire(text), "result must be smaller than the original");
   assert.ok(out.isWellFormed());
 });
@@ -259,7 +259,7 @@ test("signed/thought blocks in the writable turn are never rewritten", () => {
       ] },
     ],
   };
-  run(body, "anthropic", { truncateToolAbove: 1000 });
+  run(body, "anthropic", { truncateToolText: true, truncateToolAbove: 1000 });
   assert.deepEqual(body.messages[2].content[0], { type: "text", text: "hi", signature: "SIG" });
   assert.ok(body.messages[2].content[1].content.length < 30000, "unsigned tool result still truncated");
 });
@@ -273,7 +273,7 @@ test("Anthropic error tool_result is preserved whole", () => {
       { role: "user", content: [{ type: "tool_result", tool_use_id: "b", is_error: true, content: big }] },
     ],
   };
-  run(body, "anthropic", { truncateToolAbove: 1000 });
+  run(body, "anthropic", { truncateToolText: true, truncateToolAbove: 1000 });
   assert.equal(body.messages[2].content[0].content.length, 30000);
 });
 
@@ -288,9 +288,9 @@ test("exact duplicate tool result collapses in each protocol", () => {
   {
     const body = anthWithTool(big, big);
     const before = utf8(JSON.stringify(body));
-    run(body, "anthropic", { cacheControl: "off" });
+    run(body, "anthropic", { toolDedupe: true, cacheControl: "off" });
     const out = body.messages[4].content[0].content;
-    assert.match(out, /完全重复，已省略/);
+    assert.match(out, /identical to message \d+ text \d+/);
     assert.equal(body.messages[4].content[0].tool_use_id, "b");
     assert.ok(utf8(JSON.stringify(body)) < before);
   }
@@ -304,8 +304,8 @@ test("exact duplicate tool result collapses in each protocol", () => {
       { role: "tool", tool_call_id: "b", content: big },
     ] };
     const before = utf8(JSON.stringify(body));
-    run(body, "chat", {});
-    assert.match(body.messages[4].content, /完全重复，已省略/);
+    run(body, "chat", { toolDedupe: true });
+    assert.match(body.messages[4].content, /identical to message \d+ text \d+/);
     assert.equal(body.messages[4].tool_call_id, "b");
     assert.ok(utf8(JSON.stringify(body)) < before);
   }
@@ -319,8 +319,8 @@ test("exact duplicate tool result collapses in each protocol", () => {
       { type: "function_call_output", call_id: "b", output: big },
     ] };
     const before = utf8(JSON.stringify(body));
-    run(body, "responses", {});
-    assert.match(body.input[4].output, /完全重复，已省略/);
+    run(body, "responses", { toolDedupe: true });
+    assert.match(body.input[4].output, /identical to message \d+ text \d+/);
     assert.equal(body.input[4].call_id, "b");
     assert.ok(utf8(JSON.stringify(body)) < before);
   }
@@ -334,8 +334,8 @@ test("exact duplicate tool result collapses in each protocol", () => {
       { role: "user", parts: [{ functionResponse: { name: "t2", response: { output: big } } }] },
     ] };
     const before = utf8(JSON.stringify(body));
-    run(body, "gemini", {});
-    assert.match(body.contents[4].parts[0].functionResponse.response.output, /完全重复，已省略/);
+    run(body, "gemini", { toolDedupe: true });
+    assert.match(body.contents[4].parts[0].functionResponse.response.output, /identical to message \d+ text \d+/);
     assert.ok(utf8(JSON.stringify(body)) < before);
   }
 });
@@ -346,13 +346,13 @@ test("exact duplicate tool result collapses in each protocol", () => {
 
 test("multi-hunk markers reconstruct the current text byte-for-byte from history", () => {
   const reconstruct = (out, histText) => {
-    let r = out.replace(/\[…[^\n]*第 (\d+)–(\d+) 行未变，已省略 (\d+) 行\]\n/g, (_m, a, b, c) => {
+    let r = out.replace(/\[\.\.\. [^\n]*lines (\d+)-(\d+) unchanged, (\d+) lines omitted\]\n/g, (_m, a, b, c) => {
       a = +a; b = +b; c = +c;
       assert.equal(b - a + 1, c, "omitted count must match the referenced range");
       return histText.split("\n").slice(a - 1, b).join("\n") + "\n";
     });
-    r = r.replace(/\[与前文重复的前 (\d+) 字符已省略，见[^\]]*\]\n/g, (_m, n) => "\u0000H" + n + "\u0000");
-    r = r.replace(/\n\[与前文重复的末 (\d+) 字符已省略，见[^\]]*\]/g, (_m, n) => "\u0000T" + n + "\u0000");
+    r = r.replace(/\[leading (\d+) chars repeated from [^\]]*, omitted\]\n/g, (_m, n) => "\u0000H" + n + "\u0000");
+    r = r.replace(/\n\[trailing (\d+) chars repeated from [^\]]*, omitted\]/g, (_m, n) => "\u0000T" + n + "\u0000");
     r = r.replace(/\u0000H(\d+)\u0000/g, (_m, n) => histText.slice(0, +n));
     r = r.replace(/\u0000T(\d+)\u0000/g, (_m, n) => histText.slice(histText.length - +n));
     return r;
@@ -375,7 +375,7 @@ test("multi-hunk markers reconstruct the current text byte-for-byte from history
 
     const body = anthWithTool(histText, curText);
     const { last, historyUnchanged } = run(body, "anthropic", {
-      toolDelta: true, dedupeMin: 50, head: 9000, tail: 3000, truncateToolAbove: 100000,
+      toolDedupe: true, dedupeMin: 50, head: 9000, tail: 3000, truncateToolText: true, truncateToolAbove: 100000,
     });
     assert.ok(historyUnchanged, `seed ${seed}: history must be untouched`);
     const out = last.content[0].content;
@@ -396,7 +396,7 @@ test("history-trim truncated history: duplicated prefix dropped, new tail kept",
   const prefix = body.slice(0, 2000) + "\n...[truncated]";
   const current = body.slice(0, 2000) + "\nNEWTAIL_" + "z".repeat(60);
   const req = anthWithTool(prefix, current);
-  const { last } = run(req, "anthropic", { toolDelta: true, dedupeMin: 512, head: 9000, tail: 3000 });
+  const { last } = run(req, "anthropic", { toolDedupe: true, dedupeMin: 512, head: 9000, tail: 3000 });
   const out = last.content[0].content;
   assert.ok(out.includes("NEWTAIL_"), "new tail must survive");
   assert.ok(utf8(out) < utf8(current), "result must be smaller");
@@ -415,7 +415,7 @@ test("cacheControl auto: adds a breakpoint to the last tool, not the tool result
       { role: "user", content: [{ type: "tool_result", tool_use_id: "b", content: "R".repeat(100) }] },
     ],
   };
-  run(body, "anthropic", { cacheControl: "auto" });
+  run(body, "anthropic", { cacheControl: "auto", toolDedupe: true });
   assert.deepEqual(body.tools[1].cache_control, { type: "ephemeral" });
   assert.equal(body.tools[0].cache_control, undefined);
   assert.equal(body.messages[2].content[0].cache_control, undefined);
@@ -423,7 +423,7 @@ test("cacheControl auto: adds a breakpoint to the last tool, not the tool result
 
 test("cacheControl auto: adds a message-level breakpoint only for raw plain user text", () => {
   const body = { tools: [{ name: "a" }], messages: [{ role: "user", content: [{ type: "text", text: "a" }, { type: "text", text: "b" }] }] };
-  run(body, "anthropic", { cacheControl: "auto" });
+  run(body, "anthropic", { cacheControl: "auto", toolDedupe: true });
   assert.deepEqual(body.messages[0].content[1].cache_control, { type: "ephemeral" });
   assert.equal(body.messages[0].content[0].cache_control, undefined);
 });
@@ -434,14 +434,14 @@ test("cacheControl auto: existing breakpoint anywhere disables injection", () =>
     tools: [{ name: "a" }],
     messages: [{ role: "user", content: "hi" }],
   };
-  run(body, "anthropic", { cacheControl: "auto" });
+  run(body, "anthropic", { cacheControl: "auto", toolDedupe: true });
   assert.equal(body.tools[0].cache_control, undefined);
   assert.equal(body.messages[0].content, "hi");
 });
 
 test("cacheControl off: no breakpoints are injected", () => {
   const body = { tools: [{ name: "a" }], messages: [{ role: "user", content: "hello" }] };
-  run(body, "anthropic", { cacheControl: "off" });
+  run(body, "anthropic", { toolDedupe: true, cacheControl: "off" });
   assert.equal(body.tools[0].cache_control, undefined);
   assert.equal(body.messages[0].content, "hello");
 });
@@ -449,9 +449,9 @@ test("cacheControl off: no breakpoints are injected", () => {
 test("cacheControl auto: a deduped tool result message gets no message-level breakpoint", () => {
   const big = "Z".repeat(600);
   const body = anthWithTool(big, big);
-  run(body, "anthropic", { cacheControl: "auto" });
+  run(body, "anthropic", { cacheControl: "auto", toolDedupe: true });
   const last = body.messages[4];
-  assert.match(last.content[0].content, /完全重复，已省略/);
+  assert.match(last.content[0].content, /identical to message \d+ text \d+/);
   assert.doesNotMatch(JSON.stringify(last.content), /cache_control/);
 });
 
@@ -474,7 +474,7 @@ test("identical image in the current turn is replaced by a located placeholder",
   run(body, "anthropic", { imageDedupe: true });
   const content = body.messages[2].content;
   assert.equal(content[0].type, "image", "the retained original stays");
-  assert.match(content[2].text, /重复图片，已省略/);
+  assert.match(content[2].text, /duplicate image omitted/);
   assert.ok(utf8(JSON.stringify(body)) < before);
 });
 
@@ -489,7 +489,7 @@ test("image dedupe prefers the nearest history copy", () => {
     { role: "user", content: [clone(img)] },
   ] };
   run(body, "anthropic", { imageDedupe: true });
-  assert.match(body.messages[4].content[0].text, /消息 3 内容块 1 的图片/);
+  assert.match(body.messages[4].content[0].text, /message 3 content block 1/);
 });
 
 test("images with different detail do not dedupe", () => {
@@ -513,7 +513,7 @@ test("padded and unpadded base64 of the same bytes dedupe (image)", () => {
     { role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: unpadded } }] },
   ] };
   run(body, "anthropic", { imageDedupe: true });
-  assert.match(body.messages[2].content[0].text, /重复图片，已省略/);
+  assert.match(body.messages[2].content[0].text, /duplicate image omitted/);
 });
 
 // ---------------------------------------------------------------------------
@@ -547,7 +547,7 @@ test("unknown / mismatched protocol+body / non-writable last turn are no-ops", (
   ];
   for (const [protocol, body] of cases) {
     const snap = JSON.stringify(body);
-    onRequest(body, { protocol, options: { cacheControl: "auto", truncateToolAbove: 1 } });
+    onRequest(body, { protocol, options: { cacheControl: "auto", truncateToolText: true, truncateToolAbove: 1 } });
     assert.equal(JSON.stringify(body), snap, `${protocol}: body must not change`);
   }
 });
@@ -563,7 +563,7 @@ test("cache injection happens for anthropic only, never chat / unknown", () => {
 test("only tool text fields are compressed, never user prose", () => {
   const body = { messages: [{ role: "user", content: "PROSE ".repeat(3000) }] };
   const snap = JSON.stringify(body);
-  onRequest(body, { protocol: "anthropic", options: { truncateToolAbove: 100, head: 50, tail: 20 } });
+  onRequest(body, { protocol: "anthropic", options: { truncateToolText: true, truncateToolAbove: 100, head: 50, tail: 20 } });
   assert.equal(JSON.stringify(body), snap, "user message content is not a tool field");
 });
 
@@ -611,7 +611,7 @@ test("coexists with history-trim: an already-truncated history field is left int
   const histTruncated = visible + "\n...[truncated]";
   const body = anthWithTool(histTruncated, "short current result");
   const snap = JSON.stringify(body.messages[2]);
-  run(body, "anthropic", { toolDelta: true, dedupeMin: 512 });
+  run(body, "anthropic", { toolDedupe: true, dedupeMin: 512 });
   assert.equal(JSON.stringify(body.messages[2]), snap, "squeeze must not alter the truncated history");
   assert.equal(body.messages[2].content[0].tool_use_id, "a");
   assert.equal(body.messages[4].content[0].tool_use_id, "b");
@@ -645,7 +645,7 @@ test("responses: custom_tool_call_output as the last item still runs history-ima
     onRequest(body, { protocol: "responses", options: { historyImageKeepTurns: 1 } });
     // Old-turn image is omitted -> its content block becomes a history placeholder text block.
     assert.notEqual(JSON.stringify(body.input[0]), oldBefore, `${lastType}: old history image should be replaced`);
-    assert.ok(JSON.stringify(body.input[0].content).includes("历史图片，已省略"),
+    assert.ok(JSON.stringify(body.input[0].content).includes("historical image omitted"),
       `${lastType}: old image replaced by history placeholder`);
     // The kept (most recent) user-turn image is untouched.
     assert.equal(JSON.stringify(body.input[2]), newBefore, `${lastType}: current turn untouched`);
@@ -668,10 +668,10 @@ test("responses: custom_tool_call_output terminal item also enters current-turn 
   for (const lastType of ["function_call_output", "custom_tool_call_output"]) {
     const body = make(lastType);
     const before = utf8(JSON.stringify(body));
-    onRequest(body, { protocol: "responses", options: { truncateToolAbove: 24000, cacheControl: "off" } });
+    onRequest(body, { protocol: "responses", options: { truncateToolText: true, truncateToolAbove: 24000, cacheControl: "off" } });
     const out = body.input[2].output;
     assert.notEqual(out, big, `${lastType}: terminal output should be truncated`);
-    assert.match(out, /已截断 \d+ 字符/, `${lastType}: truncated marker present`);
+    assert.match(out, /truncated \d+ chars/, `${lastType}: truncated marker present`);
     assert.ok(utf8(JSON.stringify(body)) < before, `${lastType}: request should shrink`);
   }
 });

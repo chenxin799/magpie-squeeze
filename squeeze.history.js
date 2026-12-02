@@ -288,7 +288,7 @@ function isResponsesTextPart(part) {
 // ---------------------------------------------------------------------------
 
 // squeeze 自身插入或识别、且依赖精确字节的标记：命中即放弃折叠该文本。
-const MARKER_RE = /\[…|已截断 \d+ 字符|与…|与前文重复|与后文重复|\[truncated|【截断|已省略 \d+ 字符|重复图片，已省略|历史图片，已省略/;
+const MARKER_RE = /\[…|lines omitted\]|chars omitted\]|\[truncated|\[duplicate image omitted\]|\[historical image omitted\]|image left out here:|已截断 \d+ 字符|与…|与前文重复|与后文重复|【截断|已省略 \d+ 字符|重复图片，已省略|历史图片，已省略/;
 const FENCE_RE = /^ {0,3}(`{3,}|~{3,})/;
 
 // 按行切分并保留结尾 \n（最后一行可能没有）。供折叠用，避免正则跨行回溯。

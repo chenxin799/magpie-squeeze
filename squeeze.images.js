@@ -3,14 +3,21 @@ const DEFAULT_SCAN = 8 * 1024 * 1024;
 const MAX_CHARS = 32 * 1024 * 1024;
 const MAX_NODES = 4096;
 const MAX_TOOL_DEPTH = 16;
-const OMITTED = "[重复图片，已省略]";
-const HISTORY_OMITTED = "[历史图片，已省略]";
+// Every marker the plugin writes into model-visible text is neutral English. Legacy Chinese markers
+// written by 0.3.0 are still recognised so previously-rewritten requests keep their protection and
+// their locator pinning; they are never generated again.
+const OMITTED = "[duplicate image omitted]";
+const HISTORY_OMITTED = "[historical image omitted]";
+const LEGACY_OMITTED = "[重复图片，已省略]";
+const LEGACY_HISTORY_OMITTED = "[历史图片，已省略]";
 // Opt-in Responses history rendering understood by the agy bridge as an image slot. It is only
 // emitted for a whole block, one image block for one text block; nothing here claims that the
 // block count alone keeps an upstream cache stable, so every protection below still applies.
 const IMAGE_SLIM_OPTION = "image-slim";
 const IMAGE_SLIM_OMITTED = /^\[\d+(?:\.\d+)? MB image left out here: [^\]\r\n]*\]$/;
-const IMAGE_REF = /^\[重复图片，已省略\]\[原件见 (?:消息 ([1-9]\d*) 内容块 ([1-9]\d*(?:\/[1-9]\d*)*)|本条消息内容块 ([1-9]\d*(?:\/[1-9]\d*)*)) 的图片，同一张图\]$/;
+// New locators reference `message N content block P`; legacy ones are parsed with the same groups so
+// an old marker still pins the original it names. (message, history path) then (this-row path).
+const IMAGE_REF = /^(?:\[duplicate image omitted\]\[original: (?:message ([1-9]\d*) content block ([1-9]\d*(?:\/[1-9]\d*)*)|this message content block ([1-9]\d*(?:\/[1-9]\d*)*)), same image\]|\[重复图片，已省略\]\[原件见 (?:消息 ([1-9]\d*) 内容块 ([1-9]\d*(?:\/[1-9]\d*)*)|本条消息内容块 ([1-9]\d*(?:\/[1-9]\d*)*)) 的图片，同一张图\])$/;
 const IMAGE_MIME = /^image\/[a-z0-9][a-z0-9.+-]{0,63}$/i;
 const DATA_URL = /^data:(image\/[a-z0-9][a-z0-9.+-]{0,63});base64,/i;
 const DETAILS = ["auto", "low", "high", "original"];
@@ -18,14 +25,15 @@ const DETAILS = ["auto", "low", "high", "original"];
 // Stable, greppable placeholder prefix. Middleware uses isImagePlaceholder() instead of string equality,
 // so it keeps recognizing placeholders (e.g. for cache-boundary injection) however the locator reads.
 export function imagePlaceholder(ref) {
-  return OMITTED + "[原件见 " + ref + "，同一张图]";
+  return OMITTED + "[original: " + ref + ", same image]";
 }
 export function isImagePlaceholder(text) {
-  return (typeof text === "string" && text.startsWith(OMITTED)) || isHistoryImagePlaceholder(text)
-    || isImageSlimPlaceholder(text);
+  return (typeof text === "string" && (text.startsWith(OMITTED) || text.startsWith(LEGACY_OMITTED)))
+    || isHistoryImagePlaceholder(text) || isImageSlimPlaceholder(text);
 }
 export function isHistoryImagePlaceholder(text) {
-  return typeof text === "string" && text.startsWith(HISTORY_OMITTED);
+  return typeof text === "string"
+    && (text.startsWith(HISTORY_OMITTED) || text.startsWith(LEGACY_HISTORY_OMITTED));
 }
 // Whole-block equality only: the bridge slot must be the entire text block, never a fragment of
 // user content that happens to look similar.
@@ -281,11 +289,15 @@ function historyParts(item, proto) {
   return parts;
 }
 
+// A bare legacy omission marker (no locator) or an unrecognised locator pins nothing and blocks the
+// whole request, exactly as before. Recognised new and legacy locators form the same (row, path) key.
 function markImageReference(text, row, pinned) {
-  if (!pinned || typeof text !== "string" || !text.startsWith(OMITTED)) return true;
+  if (!pinned || typeof text !== "string"
+    || (!text.startsWith(OMITTED) && !text.startsWith(LEGACY_OMITTED))) return true;
   const ref = text.length <= 256 && IMAGE_REF.exec(text);
-  if (!ref || ref[0] !== text) return false; // Legacy marker or unrecognized locator.
-  pinned.add((ref[1] || row) + ":" + (ref[2] || ref[3]));
+  if (!ref || ref[0] !== text) return false;
+  // Groups 1–3 are the English form's (message, history path, this-row path); 4–6 the legacy form's.
+  pinned.add((ref[1] || ref[4] || row) + ":" + (ref[2] || ref[3] || ref[5] || ref[6]));
   return true;
 }
 
@@ -458,7 +470,7 @@ export function planImages(body, protocol, options) {
       const match = group.get(canonicalKey(data));
       if (!match || match.fixed || match.historyRef) return;
       const original = parts[j];
-      match.historyRef = "消息 " + (i + 1) + " 内容块 " + path + " 的图片";
+      match.historyRef = "message " + (i + 1) + " content block " + path;
       match.historyOrigin = () => parts[j] === original;
       if (--unmatched === 0) budget.nodes = 0;
     }, 0, false, "");
@@ -469,7 +481,7 @@ export function planImages(body, protocol, options) {
       slot.ref = match.historyRef;
       slot.historyOrigin = match.historyOrigin;
     } else if (match.head !== slot) {
-      slot.ref = "本条消息内容块 " + match.path + " 的图片";
+      slot.ref = "this message content block " + match.path;
       slot.origin = match.head;
     } else continue;
     slot.kind = "duplicate";

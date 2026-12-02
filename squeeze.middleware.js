@@ -23,11 +23,15 @@ const DIAG_RE = /\b(error|exception|fatal|panic|warn(?:ing)?|fail(?:ed|ure)?|den
 // 回退候选：最近保留的完整工具字段数、每次请求最多尝试的多段差异次数。
 const MAX_FULL = 16;
 const MAX_HUNK_TRIES = 6;
-// 多段差异标记（重建时识别）：[…<出处> 第 a–b 行未变，已省略 N 行]
-const HUNK_MARK = /^\[…[^\n]*第 (\d+)–(\d+) 行未变，已省略 \d+ 行\]\n$/;
-// 工具正文里若已有一行恰好形如本插件的省略/重复标记，任何我们插入的标记都会与它混淆，
-// 无法再唯一重建。此时放弃 lossful 改写，原样保留（宁可省得少，也不产生歧义）。
-const RESERVED_MARKER_LINE = /^\[…[^\n]*已省略 \d+ 行\]\n?$/;
+// Multi-hunk marker shape, plain ASCII:  [... <source> lines 3-5 unchanged, 2 lines omitted]
+// The legacy 0.3.0 Chinese shape [...<source> 第 3–5 行未变，已省略 2 行] is still reserved by
+// RESERVED_MARKER_LINE, so text written by the old version keeps the same ambiguity protection.
+const HUNK_MARK = /^\[\.\.\. [^\n]* lines (\d+)-(\d+) unchanged, \d+ lines omitted\]\n$/;
+// If a tool result already contains a line that looks exactly like this plugin's omission marker,
+// any marker we insert could not be told apart from the original text and could not be rebuilt
+// uniquely. In that case skip lossy rewriting and keep the field verbatim: save less, never create
+// ambiguity. Both the current ASCII form and the 0.3.0 Chinese form are reserved.
+const RESERVED_MARKER_LINE = /^(?:\[\.\.\. [^\n]*lines omitted\]|\[…[^\n]*已省略 \d+ 行\])\n?$/;
 function hasReservedMarkerLine(lines) {
   for (const line of lines) if (RESERVED_MARKER_LINE.test(line)) return true;
   return false;
@@ -35,6 +39,15 @@ function hasReservedMarkerLine(lines) {
 
 function integer(value, fallback, min, max) {
   return Number.isSafeInteger(value) && value >= min && value <= max ? value : fallback;
+}
+
+// Rewriting this turn's tool text is opt-in only: `toolDedupe` enables exact duplicate collapse plus
+// the line delta, and `truncateToolText` independently enables lossy head/tail truncation. A missing
+// option (or any non-boolean value) is "off". Two 0.3.0 keys are deliberately inert: `toolDelta` and
+// `truncateToolAbove` (without `truncateToolText`) used to be manifest defaults, so honoring them
+// would silently restore the old rewriting after an upgrade. Migration is documented in README.
+function optedIn(value) {
+  return value === true;
 }
 
 function signed(block) {
@@ -117,7 +130,7 @@ function historyIndex(rows, proto, opts) {
       if (text.length < opts.dedupeMin || text.length > budget) return;
       budget -= text.length;
       const exact = exactKey(text);
-      const ref = "消息 " + (i + 1) + " 的文本 " + ordinal;
+      const ref = "message " + (i + 1) + " text " + ordinal;
       if (!index.exact.has(exact)) index.exact.set(exact, { text, ref });
       if (!tool) return;
       const cut = text.endsWith(TRUNC_SUFFIX) && text.length - TRUNC_SUFFIX.length >= 256;
@@ -296,8 +309,8 @@ function multiHunk(text, prev, ref, opts, work) {
       let e = t + 1;
       while (e < omitEnd && matchA[e] === matchA[e - 1] + 1) e++;
       const seg = b.slice(t, e).join("");
-      const marker = "[…" + ref + " 第 " + (matchA[t] + 1) + "–" + (matchA[e - 1] + 1)
-        + " 行未变，已省略 " + (e - t) + " 行]\n";
+      const marker = "[... " + ref + " lines " + (matchA[t] + 1) + "-" + (matchA[e - 1] + 1)
+        + " unchanged, " + (e - t) + " lines omitted]\n";
       if (seg.length > marker.length + 8) { out += marker; omitted += e - t; }
       else out += seg;                       // 省略反而更长时，保留原文
       t = e;
@@ -319,7 +332,7 @@ function delta(text, index, opts, work) {
   const hit = index.exact.get(exactKey(text));
   if (hit && text.length <= work.exactLeft) {
     work.exactLeft -= text.length;
-    if (hit.text === text) return "[与" + hit.ref + " 完全重复，已省略 " + text.length + " 字符]";
+    if (hit.text === text) return "[identical to " + hit.ref + ", " + text.length + " chars omitted]";
   }
   const heads = index.heads.get(text.slice(0, ANCHOR)) || [];
   const tails = index.tails.get(text.slice(-ANCHOR)) || [];
@@ -369,8 +382,8 @@ function delta(text, index, opts, work) {
   let edge = null, edgeEntry = null;
   if (best) {
     const { entry, prefix, suffix } = best;
-    const head = prefix ? "[与前文重复的前 " + prefix + " 字符已省略，见" + entry.ref + "]\n" : "";
-    const tail = suffix ? "\n[与前文重复的末 " + suffix + " 字符已省略，见" + entry.ref + "]" : "";
+    const head = prefix ? "[leading " + prefix + " chars repeated from " + entry.ref + ", omitted]\n" : "";
+    const tail = suffix ? "\n[trailing " + suffix + " chars repeated from " + entry.ref + ", omitted]" : "";
     edge = head + text.slice(prefix, text.length - suffix) + tail;
     edgeEntry = entry;
   }
@@ -414,7 +427,7 @@ function truncateText(text, opts) {
   if (start >= end) return null;
   if (splitsPair(text, start)) start--;
   if (splitsPair(text, end)) end++;
-  const mark = "\n…[已截断 " + (end - start) + " 字符]…\n";
+  const mark = "\n...[truncated " + (end - start) + " chars]...\n";
   return { out: text.slice(0, start) + mark + text.slice(end), m0: start, m1: end, mark };
 }
 // 截断是否真的让线上字节变短：只比较「被删中段」与「确切标记」，首尾相消；中段必须严格长于标记。
@@ -467,10 +480,10 @@ function smartTrim(text, opts) {
   }
   const omittedAll = total - headText.length - tailText.length;
   if (!picked) return plain();
-  const inserted = "\n…[已截断 " + omittedAll + " 字符；以下为省略中段里包含 error/fail/warn 等关键字的 "
-    + count + " 行诊断]…\n"
+  const inserted = "\n...[truncated " + omittedAll + " chars; kept " + count
+    + " diagnostic lines matching error/fail/warn from the omitted middle]...\n"
     + picked
-    + "…[继续省略其余 " + (omittedAll - picked.length) + " 字符]…\n";
+    + "...[" + (omittedAll - picked.length) + " more chars still omitted]...\n";
   // 诊断版把被删中段 text.slice(headText.length, tailStart) 换成 inserted，首尾相消。只有 inserted
   // 严格短于该中段时诊断版才划算；否则回退普通 head-tail（其本身再按同样方式判定，不划算则 null）。
   // 比较只用 inserted 与中段，中段以 inserted 长度为停止阈值扫描，不受体量与 BYTE_SCAN_LIMIT 影响。
@@ -502,7 +515,7 @@ function hasCacheControl(body) {
 
 // 只给未被本轮改写、且不含图片（Bun 可能先压缩/去重，此处不可见）的纯文本 user 消息补末块断点。
 // 用 isImagePlaceholder 前缀识别（而非与旧标记逐字相等），这样 hook 生成的 locator 占位符
-// `[重复图片，已省略][原件见 …，同一张图]` 与旧的裸标记都不会拿到 message 级 cache_control。
+// `[duplicate image omitted][original: …]`（以及 0.3.0 的中文旧标记）都不会拿到 message 级 cache_control。
 function plainUserText(block) {
   return block && block.type === "text" && typeof block.text === "string"
     && !signed(block) && !isImagePlaceholder(block.text);
@@ -529,8 +542,13 @@ export function onRequest(body, ctx) {
     if (!Array.isArray(rows) || !rows.length) return;
     const last = rows[rows.length - 1];
     if (!writable(last, proto)) return;
+    // Safe defaults: this turn's tool text is echoed verbatim unless a rewrite is explicitly opted
+    // into. Exact dedupe and the line delta share one switch (toolDedupe); lossy truncation has its
+    // own (truncateToolText). Enabling one never implies the other.
+    const toolDedupe = optedIn(o.toolDedupe);
+    const truncate = optedIn(o.truncateToolText);
     const opts = {
-      toolDelta: o.toolDelta !== false,
+      toolDelta: toolDedupe,
       dedupeMin: integer(o.dedupeMin, 512, 1, 1000000),
       scanMax: integer(o.scanMax, 8388608, 0, 16777216),
       truncateToolAbove: integer(o.truncateToolAbove, 24000, 1, 16777216),
@@ -550,7 +568,7 @@ export function onRequest(body, ctx) {
     visitText(workRows[workRows.length - 1], proto, { left: MAX_HISTORY_FIELDS }, (obj, key, tool) => {
       if (!tool) return;
       const text = obj[key];
-      if (text.length >= opts.dedupeMin) {
+      if (toolDedupe && text.length >= opts.dedupeMin) {
         if (!index) index = historyIndex(workRows, proto, opts);
         const replacement = delta(text, index, opts, work);
         if (replacement !== null && byteSavings(replacement, text)) {
@@ -559,7 +577,7 @@ export function onRequest(body, ctx) {
           return;
         }
       }
-      if (text.length > opts.truncateToolAbove) {
+      if (truncate && text.length > opts.truncateToolAbove) {
         // smartTrim 有损且 opt-in；structured JSON 保持结构，走无损首尾截断。smartTrim 内部已保证
         // 只在确实比原文更短、且不比普通 head-tail 更大时才用诊断版，否则回退 head-tail。
         if (opts.trim && !looksStructured(text)) {
@@ -578,8 +596,10 @@ export function onRequest(body, ctx) {
     }
     // Adding a breakpoint after changing history would mark a different prefix for caching. Both
     // history-image omission (historyImages) and historyTrim rewrites change the history prefix, so
-    // skip the WHOLE auto-cache injection (tool breakpoint included), not just the message one.
-    if (!historyImages && !trimmed && proto === "anthropic" && (o.cacheControl == null || o.cacheControl === "auto")) {
+    // skip the WHOLE injection (tool breakpoint included), not just the message one. Only an explicit
+    // "auto" injects breakpoints: missing options and every other value leave the client's own
+    // markers exactly as sent, so installing the plugin never changes cache boundaries on its own.
+    if (!historyImages && !trimmed && proto === "anthropic" && o.cacheControl === "auto") {
       injectCacheControl(request, workRows[workRows.length - 1], deduped + truncated + imgDeduped === 0);
     }
     // 历史截断可能替换了某些条目/块，把它们写回入参的数组；未改动时 rows、request 与 body 同源，
