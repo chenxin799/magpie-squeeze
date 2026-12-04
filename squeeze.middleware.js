@@ -3,6 +3,7 @@ import { planImages, isImagePlaceholder, isToolOutputItem, omitDuplicates, repla
 import { historyTrim } from "./squeeze.history.js";
 import { ChunkSearch, hasRewriteMarker } from "./squeeze.chunks.js";
 import { preparePrune, planPrune, pruneEnabled, hasProtectedFields, isPinnedField, PRUNE_PASS } from "./squeeze.prune.js";
+import { measureWireBytes, recordMetrics } from "./squeeze.metrics.js";
 import { signed, visitText } from "./squeeze.text.js";
 
 const TRUNC_SUFFIX = "\n...[truncated]";
@@ -588,15 +589,29 @@ function imageOnlyPass(body, proto, o, guard) {
 }
 
 export function onRequest(body, ctx) {
+  let metricsOn = false;
   try {
     if (!body || !ctx) return;
     const o = ctx.options || {};
     const proto = ctx.protocol;
+    // Metrics gates: `metrics` turns on exact before/after wire accounting; `metricsLog` or `debug`
+    // emit a single-line JSON summary. The shared snapshot is only updated when one of these is set,
+    // so the default hot path records nothing.
+    metricsOn = o.metrics === true || o.metricsLog === true || o.debug === true;
     const rows = proto === "responses" ? body.input : proto === "gemini" ? body.contents
       : proto === "chat" || proto === "anthropic" ? body.messages : null;
     if (!Array.isArray(rows) || !rows.length) return;
     const last = rows[rows.length - 1];
-    if (!writable(last, proto)) return;
+    if (!writable(last, proto)) {
+      if (metricsOn) {
+        recordMetrics({ protocol: proto, skipReason: "not_writable" });
+        if (typeof ctx.report === "function") ctx.report("skipped", 0);
+      }
+      return;
+    }
+    // Exact pre-rewrite wire size, only when `metrics` is on. Taken before trim/prune/dedupe mutate
+    // the body so the "before" reflects what the client actually sent.
+    const beforeBytes = o.metrics === true ? measureWireBytes(body) : 0;
     // Default-on: this turn's tool text is deduped (content-chunks mode) and old tool results are
     // pruned unless explicitly disabled. Exact dedupe and the line delta share one switch (toolDedupe,
     // default true); lossy truncation has its own opt-in switch (truncateToolText, default off).
@@ -634,6 +649,11 @@ export function onRequest(body, ctx) {
     if (guard && guard.protected) {
       const imgDedupe = imageOnlyPass(body, proto, o, guard);
       if (o.debug) console.log("squeeze: " + proto + " protected=historyPrune image-only dedupe=" + imgDedupe);
+      if (metricsOn) {
+        recordMetrics({ protocol: proto, skipReason: "protected", rewritten: imgDedupe > 0,
+          stages: { imgDedupe } });
+        if (typeof ctx.report === "function") ctx.report(imgDedupe > 0 ? "ready" : "skipped", 0);
+      }
       return body;
     }
     // Protect every field/row a live in-request reference still needs so neither trim nor prune changes
@@ -717,8 +737,38 @@ export function onRequest(body, ctx) {
       + " historyPrune=" + pruned.length);
     if (o.debug && opts.chunks) console.log("squeeze: chunks " + JSON.stringify({ ...opts.chunks.used,
       stopped: opts.chunks.stopped, accepted: opts.chunks.accepted, builtFields: opts.chunks.builtFields }));
+    if (metricsOn) {
+      const afterBytes = o.metrics === true ? measureWireBytes(body) : 0;
+      // Exact (bytes) only when `metrics` measured both ends; otherwise a delta derived from what the
+      // stages reported, so `metricsLog`/`debug` stay cheap and never touch a second full body.
+      const saved = o.metrics === true
+        ? Math.max(0, beforeBytes - afterBytes)
+        : Math.max(0, deduped + truncated + imgDeduped + pruned.length + (historyImages ? 1 : 0) + (trimmed ? 1 : 0));
+      const written = deduped + truncated + imgDeduped + pruned.length + historyImages
+        + (trimmed ? 1 : 0) > 0;
+      const skipReason = written ? "none" : "no_savings";
+      const stages = {
+        historyTrim: trimmed ? 1 : 0,
+        historyPrune: pruned.length,
+        historyImages: historyImages ? 1 : 0,
+        toolDedupe: deduped,
+        truncate: truncated,
+        imgDedupe: imgDeduped,
+      };
+      recordMetrics({ protocol: proto, beforeBytes, afterBytes, savedBytes: saved, rewritten: written,
+        skipReason, stages });
+      if (o.metricsLog === true || o.debug === true) {
+        // 单行 JSON 摘要：仅协议、字节量、阶段计数与跳过原因，绝不含用户文本或密钥。
+        console.log("squeeze: metrics " + JSON.stringify({ protocol: proto, beforeBytes, afterBytes, savedBytes: saved,
+          stages, skipReason }));
+      }
+      if (typeof ctx.report === "function") {
+        ctx.report(saved > 0 ? "ready" : "skipped", Math.min(32768, Math.max(0, Math.round(saved))));
+      }
+    }
     return body;
   } catch (e) {
     console.log("squeeze: " + (e && e.message ? e.message : String(e)));
+    if (metricsOn) recordMetrics({ protocol: ctx && ctx.protocol, skipReason: "error" });
   }
 }
