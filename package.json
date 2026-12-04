@@ -26,6 +26,7 @@
     "squeeze.prune.js",
     "squeeze.prune.protocol.js",
     "squeeze.text.js",
+    "squeeze.structured.js",
     "squeeze.output.js",
     "icon.png",
     "README.md"

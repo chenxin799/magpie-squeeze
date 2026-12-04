@@ -68,6 +68,8 @@
 // 第四个参数 guard（仅 historyPrune 开启时传入）标明仍被活动引用需要的行：这些行整条不改，
 // 其余行与 0.3.1 单独开启时完全相同。
 
+import { distillToolOutput } from "./squeeze.structured.js";
+
 const DEFAULT_MAX_TOOL_LENGTH = 2000;
 const MIN_MAX_TOOL_LENGTH = 256;
 const MAX_MAX_TOOL_LENGTH = 1000000;
@@ -94,7 +96,10 @@ function resolveOptions(raw, proto) {
   if (protocols !== undefined && !(Array.isArray(protocols) && protocols.includes(proto))) return null;
   return {
     maxToolLength: resolveMaxToolLength(o.maxToolLength),
-    truncationMode: o.truncationMode === "head-tail" ? "head-tail" : "head",
+    // "structured" runs the tool-aware distillation engine; it falls back to "head" when the
+    // distillation would not shrink the wire (see cutText).
+    truncationMode: o.truncationMode === "head-tail" ? "head-tail"
+      : o.truncationMode === "structured" ? "structured" : "head",
     foldBlankLines: o.foldBlankLines === true,
   };
 }
@@ -235,20 +240,27 @@ function cutTextHeadTail(text, maxLength) {
   return wireShorter(result, text) ? result : text;
 }
 
-function cutText(text, maxLength, mode) {
+function cutText(text, maxLength, mode, toolName) {
   if (text.length <= maxLength) return text;
-  return mode === "head-tail" ? cutTextHeadTail(text, maxLength) : cutTextHead(text, maxLength);
+  if (mode === "head-tail") return cutTextHeadTail(text, maxLength);
+  if (mode === "structured") {
+    // Tool-aware distillation only replaces the head cut when it applies and is strictly shorter;
+    // otherwise the byte-identical head cut is kept, so this mode never grows the wire.
+    const distilled = distillToolOutput(text, toolName, { minBytes: 0 });
+    if (distilled !== null) return distilled;
+  }
+  return cutTextHead(text, maxLength);
 }
 
 // 数组型内容（anthropic tool_result.content、responses output 数组）：逐个文本块原地截断，
 // 绝不删除/重排任何块——保留块数、顺序与下标，使 squeeze 的工具文本引用与图片定位始终有效。
 // 单文本块的数组，其结果与参考实现逐字节相同；多文本块时参考实现会丢弃中段块，这里改为各自
 // 按 maxToolLength 截断，是刻意的索引安全差异。
-function cutTextParts(parts, maxLength, mode, textPredicate) {
+function cutTextParts(parts, maxLength, mode, textPredicate, toolName) {
   let changed = false;
   const out = parts.map((part) => {
     if (!textPredicate(part)) return part;
-    const cut = cutText(part.text, maxLength, mode);
+    const cut = cutText(part.text, maxLength, mode, toolName);
     if (cut === part.text) return part;
     changed = true;
     return { ...part, text: cut };
@@ -379,14 +391,14 @@ function explicitCache(body, rows, guard) {
 }
 
 // 截断单个工具文本字段的字符串内容。
-function cutStringField(container, key, opts) {
-  const cut = cutText(container[key], opts.maxToolLength, opts.truncationMode);
+function cutStringField(container, key, opts, toolName) {
+  const cut = cutText(container[key], opts.maxToolLength, opts.truncationMode, toolName);
   if (cut === container[key]) return null;
   return { ...container, [key]: cut };
 }
 
 // Anthropic 的 user 消息：tool_result 块，字符串或 text 数组，跳过 is_error。
-function cutAnthropicItem(item, opts, keep) {
+function cutAnthropicItem(item, opts, keep, toolName) {
   if (!record(item) || item.role !== "user" || !Array.isArray(item.content)) return item;
   if (signed(item) || item.content.length > MAX_BLOCKS) return item;
   let changed = false;
@@ -395,14 +407,14 @@ function cutAnthropicItem(item, opts, keep) {
     if (block.is_error === true) return block; // 错误输出不碰
     const inner = block.content;
     if (typeof inner === "string") {
-      const replaced = cutStringField(block, "content", opts);
+      const replaced = cutStringField(block, "content", opts, toolName);
       if (!replaced) return block;
       changed = true;
       return replaced;
     }
     if (Array.isArray(inner)) {
       if (inner.length > MAX_BLOCKS) return block;
-      const r = cutTextParts(inner, opts.maxToolLength, opts.truncationMode, isPlainTextBlock);
+      const r = cutTextParts(inner, opts.maxToolLength, opts.truncationMode, isPlainTextBlock, toolName);
       if (!r.changed) return block;
       changed = true;
       return { ...block, content: r.parts };
@@ -413,23 +425,23 @@ function cutAnthropicItem(item, opts, keep) {
 }
 
 // Chat 的 role:"tool" 消息，content 为字符串。
-function cutChatItem(item, opts, keep) {
+function cutChatItem(item, opts, keep, toolName) {
   if (!record(item) || item.role !== "tool" || typeof item.content !== "string" || signed(item) || keep.has(item)) return item;
-  const replaced = cutStringField(item, "content", opts);
+  const replaced = cutStringField(item, "content", opts, toolName);
   return replaced || item;
 }
 
 // OpenAI Responses 的 function_call_output：output 为字符串或 text 数组。
-function cutResponsesItem(item, opts, keep) {
+function cutResponsesItem(item, opts, keep, toolName) {
   if (!record(item) || item.type !== "function_call_output" || signed(item) || keep.has(item)) return item;
   const output = item.output;
   if (typeof output === "string") {
-    const replaced = cutStringField(item, "output", opts);
+    const replaced = cutStringField(item, "output", opts, toolName);
     return replaced || item;
   }
   if (Array.isArray(output)) {
     if (output.length > MAX_BLOCKS) return item;
-    const r = cutTextParts(output, opts.maxToolLength, opts.truncationMode, isResponsesTextPart);
+    const r = cutTextParts(output, opts.maxToolLength, opts.truncationMode, isResponsesTextPart, toolName);
     if (!r.changed) return item;
     return { ...item, output: r.parts };
   }
@@ -505,10 +517,10 @@ function cutGeminiItem(item, opts, keep) {
   return changed ? { ...item, parts } : item;
 }
 
-function cutItem(proto, item, opts, keep) {
-  if (proto === "chat") return cutChatItem(item, opts, keep);
-  if (proto === "anthropic") return cutAnthropicItem(item, opts, keep);
-  if (proto === "responses") return cutResponsesItem(item, opts, keep);
+function cutItem(proto, item, opts, keep, toolName) {
+  if (proto === "chat") return cutChatItem(item, opts, keep, toolName);
+  if (proto === "anthropic") return cutAnthropicItem(item, opts, keep, toolName);
+  if (proto === "responses") return cutResponsesItem(item, opts, keep, toolName);
   if (proto === "gemini") return cutGeminiItem(item, opts, keep);
   return item;
 }
@@ -571,6 +583,47 @@ function foldItem(proto, item) {
   return changed ? { ...item, [key]: list } : item;
 }
 
+// Pair each result row with the tool name of the call that produced it, by the provider's own id
+// (or Gemini's id-less call). Only the structured truncation mode consumes this; other modes never
+// build it, so their output stays byte-identical to the pre-0.5.0 reference implementation.
+function resultToolNames(rows, proto) {
+  const byId = new Map();
+  const addCall = (id, name) => { if (typeof id === "string") byId.set(id, name); };
+  for (const item of rows) {
+    if (!record(item)) continue;
+    if (proto === "responses" && (item.type === "function_call" || item.type === "custom_tool_call")) {
+      addCall(item.call_id, item.name);
+    } else if (proto === "chat" && Array.isArray(item.tool_calls)) {
+      for (const c of item.tool_calls) if (record(c) && record(c.function)) addCall(c.id, c.function.name);
+    } else if (proto === "anthropic" && Array.isArray(item.content)) {
+      for (const b of item.content) if (record(b) && b.type === "tool_use") addCall(b.id, b.name);
+    } else if (proto === "gemini" && Array.isArray(item.parts)) {
+      for (const p of item.parts) {
+        const fc = record(p) && (p.functionCall || p.function_call);
+        if (record(fc)) addCall(fc.id, fc.name);
+      }
+    }
+  }
+  const names = new Map();
+  rows.forEach((item, index) => {
+    if (!record(item)) return;
+    if (proto === "responses") {
+      if (item.type === "function_call_output" && byId.has(item.call_id)) names.set(index, byId.get(item.call_id));
+    } else if (proto === "chat") {
+      if (item.role === "tool" && byId.has(item.tool_call_id)) names.set(index, byId.get(item.tool_call_id));
+    } else if (proto === "anthropic" && Array.isArray(item.content)) {
+      const block = item.content.find((b) => record(b) && b.type === "tool_result");
+      if (block && byId.has(block.tool_use_id)) names.set(index, byId.get(block.tool_use_id));
+    } else if (proto === "gemini" && Array.isArray(item.parts)) {
+      for (const p of item.parts) {
+        const fr = record(p) && (p.functionResponse || p.function_response);
+        if (record(fr) && byId.has(fr.id)) { names.set(index, byId.get(fr.id)); break; }
+      }
+    }
+  });
+  return names;
+}
+
 function rowsOf(body, proto) {
   if (!record(body)) return null;
   if (proto === "responses") return Array.isArray(body.input) ? body.input : null;
@@ -600,11 +653,13 @@ export function historyTrim(body, proto, rawOptions, guard) {
   const start = turnStart(rows, proto);
   if (start === 0) return undefined; // 没有已读历史
 
+  // Only the structured mode needs the call's tool name; build the pairing once, lazily.
+  const names = opts.truncationMode === "structured" ? resultToolNames(rows, proto) : null;
   let changed = false;
   const out = rows.map((item, index) => {
     if (index >= start) return item; // 当前轮不碰
     if (guard && (guard.pinnedRows.has(index) || index <= guard.protectedThroughRow)) return item;
-    let next = cutItem(proto, item, opts, NO_KEEP);
+    let next = cutItem(proto, item, opts, NO_KEEP, names ? names.get(index) : undefined);
     if (opts.foldBlankLines) next = foldItem(proto, next);
     if (next !== item) changed = true;
     return next;
