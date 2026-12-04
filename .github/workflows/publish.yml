@@ -2,11 +2,15 @@ name: publish
 
 on:
   push:
-    tags:
-      - "v*"
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   publish:
@@ -18,13 +22,18 @@ jobs:
         with:
           node-version: 22
           registry-url: "https://registry.npmjs.org"
-      - name: Check tag matches package.json
+      # Publish only if package.json's version is not already on npm.
+      - name: Decide whether to publish
+        id: gate
         run: node scripts/publish.mjs
       - name: Install sharp
+        if: steps.gate.outputs.publish == 'true'
         run: npm install --no-save --omit=dev sharp
       - name: Test
+        if: steps.gate.outputs.publish == 'true'
         run: node --test
       - name: Publish
+        if: steps.gate.outputs.publish == 'true'
         run: npm publish --registry=https://registry.npmjs.org
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
