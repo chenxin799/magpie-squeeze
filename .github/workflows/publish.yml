@@ -55,7 +55,10 @@ jobs:
           node -e "const f='package.json',p=require('./'+f);p.name='@${{ github.repository_owner }}/'+p.name;p.publishConfig={registry:'https://npm.pkg.github.com'};require('fs').writeFileSync(f,JSON.stringify(p,null,2))"
       - name: Publish to GitHub Packages
         if: steps.gate.outputs.publish == 'true'
-        run: npm publish --access public --registry=https://npm.pkg.github.com
         working-directory: ghp-mirror/package
+        run: |
+          echo "@${GITHUB_REPOSITORY_OWNER}:registry=https://npm.pkg.github.com" > .npmrc
+          echo "//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}" >> .npmrc
+          npm publish --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
