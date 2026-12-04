@@ -364,12 +364,25 @@ test("safety: guard.protected, signed blocks, and pinned rows are untouched", ()
   assert.equal(pruneToolInputs(through, "anthropic", {}, { protectedThroughRow: 1 }), 0, "protectedThroughRow");
 });
 
-test("safety: an explicit cache_control request is untouched through the middleware", () => {
-  const body = supersedeAnthropic({ file_path: "/a.js" });
-  body.messages[0].cache_control = { type: "ephemeral" };
-  const before = wire(body);
-  onRequest(body, { protocol: "anthropic", options: { historyPrune: { triggerBytes: 1024 } } });
-  assert.equal(wire(body), before, "cache breakpoint => whole request skipped");
+test("safety: explicit cache_control protects whole request (top-level) and prefix (message-level)", () => {
+  const top = supersedeAnthropic({ file_path: "/a.js" });
+  top.cache_control = { type: "ephemeral" };
+  const topBefore = wire(top);
+  onRequest(top, { protocol: "anthropic", options: { historyPrune: { triggerBytes: 1024 } } });
+  assert.equal(wire(top), topBefore, "top-level cache_control => whole request skipped");
+
+  const prefix = supersedeAnthropic({ file_path: "/a.js" });
+  prefix.messages[1].cache_control = { type: "ephemeral" };
+  const prefixBefore = wire(prefix);
+  onRequest(prefix, { protocol: "anthropic", options: { historyPrune: { triggerBytes: 1024 } } });
+  assert.equal(prefix.messages[1].content[0].input.content, HUGE, "message[1] breakpoint protects rows 0..1");
+  assert.equal(wire(prefix), prefixBefore, "rows <= protectedThroughRow stay byte-identical");
+
+  const earlier = supersedeAnthropic({ file_path: "/a.js" });
+  earlier.messages[0].cache_control = { type: "ephemeral" };
+  onRequest(earlier, { protocol: "anthropic", options: { historyPrune: { triggerBytes: 1024 } } });
+  assert.match(earlier.messages[1].content[0].input.content, MARK_SUP,
+    "message[0] breakpoint still allows later row 1 to prune");
 });
 
 test("integration: onRequest prunes inputs by default and logs inputPrune", () => {
