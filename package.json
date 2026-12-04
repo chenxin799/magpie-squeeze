@@ -4,6 +4,7 @@
   "description": "Compress repeated context and uploaded images at the magpie gateway.",
   "type": "module",
   "license": "MIT",
+  "author": "chenxin799 <chenxin799@users.noreply.github.com> (https://github.com/chenxin799)",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/chenxin799/magpie-squeeze.git"
