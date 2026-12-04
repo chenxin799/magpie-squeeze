@@ -1,0 +1,217 @@
+// Request-wide preflight for historyPrune. No writes until references, budget, success and the
+// watermark plan have all been checked. Only keep in-request indexes, never the omitted originals.
+import { isInlineOrigin, isToolOutputItem } from "./squeeze.images.js";
+import { visitText } from "./squeeze.text.js";
+import { collectResults } from "./squeeze.prune.protocol.js";
+
+const MAX_NODES = 16384;
+const MAX_BYTES = 16 * 1024 * 1024;
+export const PRUNE_PASS = "PRUNE_PASS";
+// A verification/budget failure that must become a whole-request pass-through.
+const stop = () => { const e = new Error("historyPrune: pass through"); e.code = PRUNE_PASS; throw e; };
+const record = x => x !== null && typeof x === "object" && !Array.isArray(x);
+const integer = (n, d, lo, hi) => Number.isSafeInteger(n) && n >= lo && n <= hi ? n : d;
+export function pruneEnabled(raw, proto) {
+  return raw === true || (record(raw) && (raw.protocols === undefined ||
+    (Array.isArray(raw.protocols) && raw.protocols.includes(proto))));
+}
+const rowsOf = (b, p) => p === "gemini" ? b.contents : p === "responses" ? b.input : b.messages;
+
+// Find *each* reserved fragment, not just the first good marker in a field. The second parser is
+// anchored at that position and only sees a bounded slice. Bare image placeholders cannot name an
+// original. Known lossy markers with no locator just pin their carrier. Unknown forms fail closed.
+const TOKEN = /\[identical to|\[leading |\[trailing |\[\.\.\. message|\[与消息|\[与前文|\[…|\[duplicate image|\[重复图片|\[original:|\[原件见|lines omitted\]|chars omitted\]|, omitted\]|chars repeated from|message [0-9]+ (?:text|content block)|已省略|见消息|同一张图\]|\[history pruned:|\[truncated|\[historical image omitted\]|\[历史图片，已省略\]|image left out here:|已截断|【截断/g;
+const EXACT = /^\[identical to message ([1-9]\d*) text ([1-9]\d*), ([1-9]\d*) chars omitted\]/;
+const EDGE = /^\[(?:leading|trailing) ([1-9]\d*) chars repeated from message ([1-9]\d*) text ([1-9]\d*), omitted\]/;
+const HUNK = /^\[\.\.\. message ([1-9]\d*) text ([1-9]\d*) lines ([1-9]\d*)-([1-9]\d*) unchanged, ([1-9]\d*) lines omitted\]/;
+const ZH_EXACT = /^\[与消息 ([1-9]\d*) 的文本 ([1-9]\d*) 完全重复，已省略 ([1-9]\d*) 字符\]/;
+const ZH_EDGE = /^\[与前文重复的[前末] ([1-9]\d*) 字符已省略，见消息 ([1-9]\d*) 的文本 ([1-9]\d*)\]/;
+const ZH_HUNK = /^\[…消息 ([1-9]\d*) 的文本 ([1-9]\d*) 第 ([1-9]\d*)–([1-9]\d*) 行未变，已省略 ([1-9]\d*) 行\]/;
+const IMAGE = /^\[duplicate image omitted\]\[original: (?:message ([1-9]\d*)|this message) content block ([1-9]\d*(?:\/[1-9]\d*)*), same image\]/;
+const ZH_IMAGE = /^\[重复图片，已省略\]\[原件见 (?:消息 ([1-9]\d*) 内容块 |本条消息内容块 )([1-9]\d*(?:\/[1-9]\d*)*) 的图片，同一张图\]/;
+const LOSSY = /^(?:\[history pruned:|\[truncated|\[historical image omitted\]|\[历史图片，已省略\]|image left out here:|已截断|【截断)/;
+
+// Uses the exact delta writer's ordinal traversal (including its error exclusions). The separate
+// outer JSON walk finds marker *carriers* even in errors, tool args, system or protected metadata.
+function checkReferences(body, rows, proto, spend, budget) {
+  const pinnedRows = new Set(), textSourceRows = new Set(), imagePins = new Set();
+  const textRows = new Map(), lineCounts = new Map(), images = new Map();
+  let nodes = MAX_NODES, hasReference = false;
+  function source(row, ordinal) {
+    if (!textRows.has(row)) {
+      // Bound the property reads by what is left of the shared budget: visitText stops after
+      // `steps.left` fields, so an eager enumeration of a hostile row cannot outrun the budget.
+      const fields = [], steps = { left: MAX_NODES, spend };
+      visitText(rows[row], proto, steps, (obj, key) => { fields.push(obj[key]); });
+      if (steps.left < 0) stop();
+      textRows.set(row, fields);
+    }
+    const value = textRows.get(row)[ordinal - 1];
+    if (typeof value !== "string") stop();
+    return value;
+  }
+  function sourceLines(row, ordinal, value) {
+    const key = row + ":" + ordinal;
+    if (!lineCounts.has(key)) {
+      spend(1 + value.length);
+      let lines = value.length && !value.endsWith("\n") ? 1 : 0;
+      for (let i = 0; i < value.length; i++) if (value.charCodeAt(i) === 10) lines++;
+      lineCounts.set(key, lines);
+    }
+    return lineCounts.get(key);
+  }
+  function image(row, path, selfRow) {
+    const key = (selfRow ? "self:" + selfRow : "msg:" + row) + "#" + path;
+    if (images.has(key)) return;
+    const item = rows[selfRow ? selfRow : row];
+    let parts = proto === "gemini" ? item.parts : isToolOutputItem(item, proto) ? item.output : item.content;
+    let block, inError = false;
+    for (const step of path.split("/")) {
+      spend(1 + step.length);
+      if (!Array.isArray(parts) || !record(block = parts[Number(step) - 1])) stop();
+      // A locator must name an image the planner will actually keep: error results are never used
+      // as a retained original, so an image inside one cannot be a valid target (R10).
+      if (block.type === "tool_result" && block.is_error === true) inError = true;
+      parts = proto === "anthropic" && block.type === "tool_result" ? block.content : null;
+    }
+    if (inError || !isInlineOrigin(block, proto, spend)) stop();
+    images.set(key, true);
+    if (!selfRow) imagePins.add(block);
+  }
+  function scan(text, carrier) {
+    spend(1 + text.length);
+    TOKEN.lastIndex = 0;
+    let hit;
+    while ((hit = TOKEN.exec(text))) {
+      const width = Math.min(256, text.length - hit.index);
+      spend(8 * width + 1);
+      const part = text.slice(hit.index, hit.index + width);
+      pinnedRows.add(carrier);
+      if (LOSSY.test(part)) continue;
+      let m, row, ordinal;
+      if ((m = IMAGE.exec(part) || ZH_IMAGE.exec(part))) {
+        if (m[1]) {
+          row = Number(m[1]) - 1;
+          if (row < 0 || row >= rows.length || (carrier >= 0 && row > carrier)) stop();
+          image(row, m[2]);
+        } else {
+          if (carrier < 0) stop();
+          image(0, m[2], carrier);
+        }
+      } else {
+        let kind;
+        if ((m = EXACT.exec(part) || ZH_EXACT.exec(part))) kind = "exact";
+        else if ((m = EDGE.exec(part) || ZH_EDGE.exec(part))) kind = "edge";
+        else if ((m = HUNK.exec(part) || ZH_HUNK.exec(part))) kind = "hunk";
+        else stop();
+        row = Number(m[kind === "edge" ? 2 : 1]) - 1;
+        ordinal = Number(m[kind === "edge" ? 3 : 2]);
+        if (row < 0 || row >= rows.length || (carrier >= 0 && row >= carrier)) stop();
+        pinnedRows.add(row); textSourceRows.add(row);
+        const value = source(row, ordinal);
+        if (kind === "exact" && Number(m[3]) !== value.length) stop();
+        if (kind === "edge" && Number(m[1]) > value.length) stop();
+        if (kind === "hunk" && (Number(m[4]) - Number(m[3]) + 1 !== Number(m[5]) ||
+          Number(m[4]) > sourceLines(row, ordinal, value))) stop();
+      }
+      TOKEN.lastIndex = hit.index + m[0].length;
+      hasReference = true;
+    }
+  }
+  // Tool arguments are often JSON *strings*; a reference inside them is escaped (e.g. `\uXXXX`).
+  // Decode a structurally valid JSON object string under the same budget before scanning, so a marker
+  // is found whether its non-ASCII was written literally or escaped (R5). Invalid JSON stays a
+  // plain string and is scanned as-is.
+  function scanMaybeJson(text, carrier) {
+    scan(text, carrier);
+    const head = text.trimStart();
+    if (!head || head[0] !== "{" || text.length > 262144) return;
+    spend(1 + text.length);
+    let parsed;
+    try { parsed = JSON.parse(text); } catch { return; }
+    if (record(parsed)) walkDecoded(parsed, carrier);
+  }
+  function walkDecoded(value, carrier) {
+    spend(1);
+    if (--nodes < 0) stop();
+    if (typeof value === "string") { scanMaybeJson(value, carrier); return; }
+    if (!value || typeof value !== "object") return;
+    if (Array.isArray(value)) {
+      if (value.length > nodes) stop();
+      for (const v of value) walkDecoded(v, carrier);
+      return;
+    }
+    for (const key in value) { scan(key, carrier); walkDecoded(value[key], carrier); }
+  }
+  function walk(value, row, depth) {
+    spend(1);
+    if (--nodes < 0 || depth > 48) stop();
+    if (typeof value === "string") { scanMaybeJson(value, row); return; }
+    if (!value || typeof value !== "object") return;
+    if (Array.isArray(value)) {
+      if (value.length > nodes) stop();
+      for (let i = 0; i < value.length; i++) walk(value[i], value === rows ? i : row, depth + 1);
+      return;
+    }
+    if (value.thought === true || value.type === "thinking" || value.type === "redacted_thinking" ||
+      value.type === "reasoning" || value.encrypted_content != null || value.signature != null ||
+      value.thoughtSignature != null || value.thought_signature != null || value.cache_control != null ||
+      value.cachedContent != null || value.cached_content != null) stop();
+    for (const key in value) {
+      // Object keys can themselves contain model-visible text (notably structured response data).
+      scan(key, row);
+      walk(value[key], row, depth + 1);
+    }
+  }
+  walk(body, -1, 0);
+  return { pinnedRows, textSourceRows, imagePins, hasReference };
+}
+
+export function preparePrune(body, proto, raw) {
+  if (!pruneEnabled(raw, proto)) return null;
+  const rows = rowsOf(body, proto);
+  if (!Array.isArray(rows)) stop();
+  const budget = { left: integer(raw.scanMax, 8 * 1024 * 1024, 0, MAX_BYTES) };
+  const spend = n => { if ((budget.left -= n) < 0) stop(); };
+  const trigger = integer(raw.triggerBytes, 200000, 1024, MAX_BYTES);
+  return { ...checkReferences(body, rows, proto, spend, budget), rows, spend, budget, trigger,
+    target: Math.min(trigger, integer(raw.targetBytes, 100000, 0, MAX_BYTES)),
+    min: integer(raw.minFieldBytes, 4096, 256, 1024 * 1024) };
+}
+
+// Same as planPrune, but a budget failure throws to the caller instead of being swallowed, so the
+// middleware can choose the whole-request fallback. `guard` is null when prune is off.
+export function planPruneStrict(rows, proto, guard) {
+  if (!guard) return [];
+  const { candidates, totalBytes } = collectResults(rows, proto, guard.spend);
+  const plan = [];
+  let remaining = totalBytes;
+  if (remaining < guard.trigger) return plan;
+  for (const f of candidates) {
+    guard.spend(1);
+    if (remaining <= guard.target) break;
+    if (f.bytes < guard.min || guard.pinnedRows.has(f.row)) continue;
+    // A trimmed source that lost its JSON evidence is already excluded above; a truncated one that
+    // still says is_error:false is safe to replace in place (block count and ordinals are unchanged).
+    const name = String(f.name || "").slice(0, 40).replace(/[^a-zA-Z0-9_.-]/g, "");
+    const marker = "[history pruned: " + f.obj[f.key].length + " chars" +
+      (name ? ' from tool "' + name + '"' : "") + "; success: " + f.signal + "]";
+    // Marker is printable ASCII with at most two JSON escapes. Original wire bytes >= raw bytes.
+    guard.spend(1 + marker.length);
+    if (f.bytes <= marker.length + 2) continue;
+    plan.push({ obj: f.obj, key: f.key, marker });
+    remaining -= f.bytes - marker.length;
+  }
+  return plan;
+}
+
+export const planPrune = planPruneStrict;
+export function pruneHistory(body, proto, raw) {
+  try {
+    const guard = preparePrune(body, proto, raw);
+    if (!guard) return 0;
+    const plan = planPruneStrict(guard.rows, proto, guard);
+    for (const f of plan) f.obj[f.key] = f.marker;
+    return plan.length;
+  } catch { return 0; }
+}

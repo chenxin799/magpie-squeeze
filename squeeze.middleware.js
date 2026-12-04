@@ -1,6 +1,9 @@
 // 同步 moejs 热路径。只写最后一条 user/tool 的内容，可选缓存断点另行处理。
 import { planImages, isImagePlaceholder, isToolOutputItem, omitDuplicates, replaceHistoryImages } from "./squeeze.images.js";
 import { historyTrim } from "./squeeze.history.js";
+import { ChunkSearch, hasRewriteMarker } from "./squeeze.chunks.js";
+import { preparePrune, planPrune, pruneEnabled, PRUNE_PASS } from "./squeeze.prune.js";
+import { signed, visitText } from "./squeeze.text.js";
 
 const TRUNC_SUFFIX = "\n...[truncated]";
 const ANCHOR = 48;
@@ -36,24 +39,34 @@ function hasReservedMarkerLine(lines) {
   for (const line of lines) if (RESERVED_MARKER_LINE.test(line)) return true;
   return false;
 }
+function hasReservedMarkerText(text) { return hasRewriteMarker(text); }
 
 function integer(value, fallback, min, max) {
   return Number.isSafeInteger(value) && value >= min && value <= max ? value : fallback;
 }
 
-// Rewriting this turn's tool text is opt-in only: `toolDedupe` enables exact duplicate collapse plus
-// the line delta, and `truncateToolText` independently enables lossy head/tail truncation. A missing
-// option (or any non-boolean value) is "off". Two 0.3.0 keys are deliberately inert: `toolDelta` and
-// `truncateToolAbove` (without `truncateToolText`) used to be manifest defaults, so honoring them
-// would silently restore the old rewriting after an upgrade. Migration is documented in README.
+// DEFAULT-ON (0.4.0 default-on build). Two rewrites are now ON when the option is absent, and can be
+// turned OFF explicitly:
+//   - `toolDedupe` (default true): exact duplicate collapse + line delta on this turn's tool text.
+//     Its mode defaults to "content-chunks" (see the toolDedupeMode resolution in onRequest); set
+//     `toolDedupe:false` to restore the byte-for-byte 0.3.1 passthrough. `truncateToolText`'s lossy
+//     truncation stays independent and off.
+//   - `historyPrune` (default true): old successful tool results may be replaced by a one-line marker
+//     when the request's tool text exceeds the default trigger. Set `historyPrune:false` to disable it.
+// Only an explicit boolean `false` disables a default-on switch; any other value (including a typo or a
+// non-boolean) keeps the default. `truncateToolText` remains opt-in via a strict `=== true`. The two
+// 0.3.0 keys `toolDelta` and `truncateToolAbove` are still deliberately inert (without `truncateToolText`).
 function optedIn(value) {
-  return value === true;
+  return value !== false; // default-on: absent/typo/non-boolean keep it on; only explicit false disables
 }
-
-function signed(block) {
-  return block && (block.thought === true || block.thoughtSignature != null
-    || block.thought_signature != null || block.signature != null);
+// Resolve the `historyPrune` value handed to the prune preflight. Missing means "enabled with defaults"
+// (a bare `true`); explicit `false` disables. Any object is passed through unchanged so its sub-options
+// (and `protocols`) keep working. This is what makes historyPrune default-on without depending on the
+// manifest's declared value being auto-applied by the host (it is not — see README/RELEASE-NOTE).
+function resolveHistoryPrune(value) {
+  return value === undefined ? true : value;
 }
+const SUPPORTED_DEDUPE_MODES = ["content-chunks", "legacy"];
 
 function writable(item, proto) {
   if (!item || signed(item)) return false;
@@ -62,49 +75,6 @@ function writable(item, proto) {
   if (proto === "responses") return isToolOutputItem(item, proto)
     || ((!item.type || item.type === "message") && item.role === "user");
   return item.role === "user" || (proto === "chat" && item.role === "tool");
-}
-
-// 历史和本轮用同一规则枚举文本，保留签名块、错误与结构化元数据。
-function visitText(item, proto, steps, emit) {
-  if (--steps.left < 0 || !item || signed(item)) return;
-  if (proto === "gemini") {
-    if (!Array.isArray(item.parts) || item.parts.length > 256) return;
-    for (const p of item.parts) {
-      if (--steps.left < 0) return;
-      if (!p || signed(p)) continue;
-      if (typeof p.text === "string") emit(p, "text", false);
-      const fn = p.functionResponse || p.function_response;
-      const r = fn && fn.response;
-      if (!r || typeof r !== "object" || r.error != null) continue;
-      for (const key of ["output", "result", "content", "stdout"]) {
-        if (typeof r[key] === "string") emit(r, key, true);
-      }
-    }
-    return;
-  }
-  // 工具输出条目含 function_call_output 与 custom_tool_call_output 两种；文本都在 output 字段。
-  const output = proto === "responses" && isToolOutputItem(item, proto);
-  if (proto === "responses" && !output && item.type && item.type !== "message") return;
-  const tool = output || (proto === "chat" && item.role === "tool");
-  const key = output ? "output" : "content";
-  const content = item[key];
-  if (typeof content === "string") { emit(item, key, tool); return; }
-  if (!Array.isArray(content) || content.length > 256) return;
-  for (const b of content) {
-    if (--steps.left < 0) return;
-    if (!b || signed(b)) continue;
-    if (proto === "anthropic" && b.type === "tool_result") {
-      if (b.is_error === true) continue;
-      if (typeof b.content === "string") emit(b, "content", true);
-      else if (Array.isArray(b.content) && b.content.length <= 256) {
-        for (const p of b.content) {
-          if (--steps.left < 0) return;
-          if (p && !signed(p) && p.type === "text" && typeof p.text === "string") emit(p, "text", true);
-        }
-      }
-    } else if ((b.type === "text" || (proto === "responses" && (b.type === "input_text" || b.type === "output_text")))
-      && typeof b.text === "string") emit(b, "text", tool);
-  }
 }
 
 function exactKey(s) {
@@ -139,6 +109,7 @@ function historyIndex(rows, proto, opts) {
       const entry = { text: visible, ref, cut };
       remember(index.heads, visible.slice(0, ANCHOR), entry);
       if (!cut) {
+        if (opts.chunks) opts.chunks.remember(entry);
         remember(index.tails, visible.slice(-ANCHOR), entry);
         // 最近保留的完整工具字段，供无锚点时的有界回退。历史由近及远遍历（i 递减，先遇最近），
         // 故 unshift 前插后：队首是「最不新的保留项」，队尾始终是最新一条；回退从队尾往前取，
@@ -179,13 +150,11 @@ function splitsPair(text, pos) {
 
 // 按换行切分并保留行尾 \n，最后一行可能没有换行。
 function splitLines(text) {
-  const out = [];
-  let i = 0;
-  for (let j = 0; j < text.length; j++) {
-    if (text.charCodeAt(j) === 10) { out.push(text.slice(i, j + 1)); i = j + 1; }
-  }
-  if (i < text.length) out.push(text.slice(i));
-  return out;
+  const parts = text.split("\n");
+  const last = parts.length - 1;
+  for (let i = 0; i < last; i++) parts[i] += "\n";
+  if (parts.length && parts[last] === "") parts.pop();
+  return parts;
 }
 
 // 结构化文本（可被 JSON.parse 的对象/数组）：有损截断会破坏结构，不进入 lossful 模式。
@@ -241,6 +210,13 @@ function wireShorter(small, larger) {
   if (sb < 0) return false; // defensive; Infinity stop never trips
   return jsonStrBytes(larger, sb) < 0; // larger exceeds sb iff its wire bytes are greater than small's
 }
+function wireShorterFast(small, larger) {
+  if (small.length > BYTE_SCAN_LIMIT) return false;
+  const sb = jsonStrBytes(small, Infinity);
+  if (sb < 0) return false;
+  if (larger.length > sb) return true; // wireBytes(larger) >= larger.length > sb, strictly
+  return jsonStrBytes(larger, sb) < 0;
+}
 // Kept for the dedupe / multiHunk / edge paths, which compare a whole rewritten string to the original.
 function byteSavings(out, text) { return wireShorter(out, text); }
 
@@ -248,7 +224,7 @@ function byteSavings(out, text) { return wireShorter(out, text); }
 // 输出对当前文本精确可逆：变更行原样保留；未变行只在「历史行号连续」时才合并成省略标记，
 // 历史位置出现间隙（删除/重排）就在间隙处拆分，因此删除也能逐字重建，绝不谎报连续区间。
 // 只在 UTF-8 字节真正变短时返回；单行文本、超大文本、过预算、匹配不足时返回 null。
-function multiHunk(text, prev, ref, opts, work) {
+function multiHunk(text, prev, ref, opts, work, chunks, proof) {
   if (prev.length < 256 || text.length < 256) return null;
   if (!prev.includes("\n") || !text.includes("\n")) return null;
   if (text.length > MAX_DIFF_WORK || prev.length > MAX_DIFF_WORK) return null;
@@ -276,7 +252,11 @@ function multiHunk(text, prev, ref, opts, work) {
     const cand = pos.get(b[j]);
     if (!cand) continue;
     let k = -1;
-    for (const idx of cand) { if (idx >= nextA) { k = idx; break; } }
+    for (const idx of cand) {
+      if (chunks && !chunks.take("probes", 1)) return null;
+      if (idx < nextA) continue;
+      k = idx; break;
+    }
     if (k < 0) continue;
     matchA[j] = k; nextA = k + 1; matched++;
   }
@@ -324,11 +304,25 @@ function multiHunk(text, prev, ref, opts, work) {
     idx = e;
   }
   if (idx < b.length) emitEqual(idx, b.length);
-  if (omitted < MIN_OMIT_LINES || !byteSavings(out, text)) return null;
+  if (omitted < MIN_OMIT_LINES) return null;
+  // F-only strict per-segment proof — NO request-level side effect; only reports THIS call's result via the
+  // caller-owned `proof` object. Every emitted marker replaced a `seg` with seg.length > marker.length+8;
+  // the marker is canonical ASCII "message N text K" + one trailing LF (wire bytes = marker.length+1); any
+  // text's JSON wire >= its code-unit length; non-marker parts are byte-identical -> out_wire < text_wire
+  // STRICTLY, provided ref is canonical ASCII and out <= BYTE_SCAN_LIMIT. Else use the original byte gate.
+  // Only compute the proof when it can actually be delivered (F: chunks truthy AND a per-field proof
+  // object was supplied). Otherwise: no regex test, no proof — straight to the original byte gate.
+  let __proven = false;
+  if (chunks && proof) {
+    const __refAscii = /^message [0-9]+ text [0-9]+$/.test(ref);
+    __proven = __refAscii && out.length <= BYTE_SCAN_LIMIT;
+  }
+  if (!__proven && !(chunks ? wireShorterFast(out, text) : byteSavings(out, text))) return null;
+  if (proof && chunks) { proof.proven = true; proof.out = out; }
   return out;
 }
 
-function delta(text, index, opts, work) {
+function delta(text, index, opts, work, proofOut) {
   const hit = index.exact.get(exactKey(text));
   if (hit && text.length <= work.exactLeft) {
     work.exactLeft -= text.length;
@@ -414,6 +408,12 @@ function delta(text, index, opts, work) {
       }
     }
     if (hunk !== null && (edge === null || byteSavings(hunk, edge))) return hunk;
+  }
+  if (edge === null && opts.chunks && !opts.chunks.stopped) {
+    for (const entry of index.full) candidates.add(entry);
+    return opts.chunks.choose(text, text, candidates, (target, entry, budget, p) =>
+      multiHunk(target, entry.text, entry.ref, opts, { hunkLeft: target.length + entry.text.length }, budget, p),
+      wireShorter, true, proofOut);
   }
   return edge;
 }
@@ -542,11 +542,15 @@ export function onRequest(body, ctx) {
     if (!Array.isArray(rows) || !rows.length) return;
     const last = rows[rows.length - 1];
     if (!writable(last, proto)) return;
-    // Safe defaults: this turn's tool text is echoed verbatim unless a rewrite is explicitly opted
-    // into. Exact dedupe and the line delta share one switch (toolDedupe); lossy truncation has its
-    // own (truncateToolText). Enabling one never implies the other.
+    // Default-on: this turn's tool text is deduped (content-chunks mode) and old tool results are
+    // pruned unless explicitly disabled. Exact dedupe and the line delta share one switch (toolDedupe,
+    // default true); lossy truncation has its own opt-in switch (truncateToolText, default off).
+    // Enabling one never implies the other.
     const toolDedupe = optedIn(o.toolDedupe);
-    const truncate = optedIn(o.truncateToolText);
+    const truncate = o.truncateToolText === true; // stays opt-in (default off)
+    // toolDedupeMode is a supported, effective option. Default "content-chunks"; `"legacy"` reproduces
+    // the pre-chunks exact/greedy path; any other value is treated as content-chunks (fail safe = default).
+    const toolDedupeMode = SUPPORTED_DEDUPE_MODES.includes(o.toolDedupeMode) ? o.toolDedupeMode : "content-chunks";
     const opts = {
       toolDelta: toolDedupe,
       dedupeMin: integer(o.dedupeMin, 512, 1, 1000000),
@@ -555,23 +559,63 @@ export function onRequest(body, ctx) {
       head: integer(o.head, 9000, 0, 16777216), tail: integer(o.tail, 3000, 0, 16777216),
       trim: o.trim === "smart" || o.smartTrim === true
     };
-    // 历史工具结果先按长度截短（opt-in），再据其构建去重索引：截断只替换字段、不改索引，文本定位与
-    // 图片槽位随之保持有效。若得到新 body，后续改写都作用在它的数组上，末尾把被改动的数组写回入参。
-    const trimmed = historyTrim(body, proto, o.historyTrim);
-    const request = trimmed || body;
-    const workRows = proto === "responses" ? request.input : proto === "gemini" ? request.contents : request.messages;
+    // C is a single transaction: prepare (references + budget) → plan prune → commit. If enablement
+    // succeeds but any later stage exhausts the shared budget or cannot verify, the whole request is
+    // passed through unchanged — no partial trim, prune, image rewrite or new cache breakpoint. This
+    // applies only when prune is on; with prune off the guard is null and the path below is exactly
+    // v0.3.1. The one exception is a prune-enabled request whose last row is not writable (e.g. an
+    // assistant prefill): there is nothing to prune and no shared state, so it stays fully compatible.
+    const pruneValue = resolveHistoryPrune(o.historyPrune);
+    const pruneOn = pruneEnabled(pruneValue, proto);
+    let guard = null;
+    if (pruneOn) {
+      try { guard = preparePrune(body, proto, pruneValue); } catch (e) { if (e && e.code === PRUNE_PASS) return; throw e; }
+    }
+    // Protect every field/row a live in-request reference still needs so neither trim nor prune changes
+    // what the reference points at. Trim rewrites a copy-on-write body; prune works on its rows.
+    let trimmed, request = body, pruned = [];
+    if (pruneOn) {
+      try {
+        trimmed = historyTrim(body, proto, o.historyTrim, guard);
+        request = trimmed || body;
+        const prerows = proto === "responses" ? request.input : proto === "gemini" ? request.contents : request.messages;
+        pruned = planPrune(prerows, proto, guard);
+        for (const entry of pruned) entry.obj[entry.key] = entry.marker;
+      } catch (e) {
+        if (e && e.code === PRUNE_PASS) return; // late budget/verification failure: pass the whole body through
+        throw e;
+      }
+    } else {
+      trimmed = historyTrim(body, proto, o.historyTrim);
+    }
+    let workRows = proto === "responses" ? request.input : proto === "gemini" ? request.contents : request.messages;
+    if (trimmed) {
+      // Publish the trim rewrite now so later stages and the final return see the same arrays.
+      if (proto === "responses") body.input = (workRows = trimmed.input);
+      else if (proto === "gemini") body.contents = (workRows = trimmed.contents);
+      else body.messages = (workRows = trimmed.messages);
+      request = body;
+    }
     // Build text locators against the same block order the provider will receive.
-    const historyImages = replaceHistoryImages(request, proto, o);
+    const historyImages = replaceHistoryImages(request, proto, o, guard);
     let index, deduped = 0, truncated = 0, imgDeduped = 0;
     const work = { left: Math.min(opts.scanMax, MAX_DIFF_WORK), exactLeft: opts.scanMax,
       hunkLeft: Math.min(opts.scanMax, MAX_DIFF_WORK), hunkTriesLeft: MAX_HUNK_TRIES };
-    visitText(workRows[workRows.length - 1], proto, { left: MAX_HISTORY_FIELDS }, (obj, key, tool) => {
+    if (toolDedupe && !truncate && toolDedupeMode === "content-chunks") opts.chunks = new ChunkSearch(opts.scanMax);
+    const currentRow = workRows.length - 1;
+    visitText(workRows[currentRow], proto, { left: MAX_HISTORY_FIELDS }, (obj, key, tool) => {
       if (!tool) return;
+      // A current-turn field that carries a reference (or is a referenced source) is left verbatim, so
+      // this turn's truncation/dedupe cannot delete the carrier or the text it points at (R4).
+      if (guard && (guard.pinnedRows.has(currentRow) || guard.textSourceRows.has(currentRow))) return;
       const text = obj[key];
       if (toolDedupe && text.length >= opts.dedupeMin) {
         if (!index) index = historyIndex(workRows, proto, opts);
-        const replacement = delta(text, index, opts, work);
-        if (replacement !== null && byteSavings(replacement, text)) {
+        // Field-local proof ONLY when F can actually run (chunks + exact content-chunks mode). Legacy
+        // dedupe fields allocate nothing and skip the proof path entirely (F-off adds no work).
+        const proof = opts.chunks && toolDedupeMode === "content-chunks" ? {} : null;
+        const replacement = delta(text, index, opts, work, proof);
+        if (replacement !== null && ((proof && proof.proven === true && proof.out === replacement) ? true : byteSavings(replacement, text))) {
           obj[key] = replacement;
           deduped++;
           return;
@@ -599,18 +643,17 @@ export function onRequest(body, ctx) {
     // skip the WHOLE injection (tool breakpoint included), not just the message one. Only an explicit
     // "auto" injects breakpoints: missing options and every other value leave the client's own
     // markers exactly as sent, so installing the plugin never changes cache boundaries on its own.
-    if (!historyImages && !trimmed && proto === "anthropic" && o.cacheControl === "auto") {
+    // Adding a breakpoint after a real history rewrite would mark a different prefix for caching.
+    if (!historyImages && !trimmed && !pruned.length && !(guard && guard.hasReference) && proto === "anthropic" && o.cacheControl === "auto") {
       injectCacheControl(request, workRows[workRows.length - 1], deduped + truncated + imgDeduped === 0);
     }
     // 历史截断可能替换了某些条目/块，把它们写回入参的数组；未改动时 rows、request 与 body 同源，
     // 此赋值是幂等的（无改写）。全部逻辑都作用在 request/workRows 上，最后只需回写一次。
-    if (trimmed) {
-      if (proto === "responses") body.input = workRows;
-      else if (proto === "gemini") body.contents = workRows;
-      else body.messages = workRows;
-    }
     if (o.debug) console.log("squeeze: " + proto + " dedupe=" + deduped + " truncate=" + truncated
-      + " imgDedupe=" + imgDeduped + " historyImages=" + historyImages + " historyTrim=" + (trimmed ? 1 : 0));
+      + " imgDedupe=" + imgDeduped + " historyImages=" + historyImages + " historyTrim=" + (trimmed ? 1 : 0)
+      + " historyPrune=" + pruned.length);
+    if (o.debug && opts.chunks) console.log("squeeze: chunks " + JSON.stringify({ ...opts.chunks.used,
+      stopped: opts.chunks.stopped, accepted: opts.chunks.accepted, builtFields: opts.chunks.builtFields }));
     return body;
   } catch (e) {
     console.log("squeeze: " + (e && e.message ? e.message : String(e)));

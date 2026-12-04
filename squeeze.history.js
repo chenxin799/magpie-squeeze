@@ -65,6 +65,8 @@
 //
 // 返回：无改写返回 undefined（网关不重复序列化整包）；有改写返回新的 body（浅拷贝 + 被替换的数组
 // 与条目，未改动的条目保持同一引用）。
+// 第四个参数 guard（仅 historyPrune 开启时传入）标明仍被活动引用需要的行：这些行整条不改，
+// 其余行与 0.3.1 单独开启时完全相同。
 
 const DEFAULT_MAX_TOOL_LENGTH = 2000;
 const MIN_MAX_TOOL_LENGTH = 256;
@@ -73,6 +75,8 @@ const TOOL_TRUNCATION_LOOKBACK = 80;
 const HEAD_RATIO = 0.65;
 const TRUNCATION_SUFFIX = "\n...[truncated]";
 const MAX_BLOCKS = 256;
+// Rows/items named by a live in-request reference when historyPrune shares its preflight.
+const NO_KEEP = { has: () => false };
 
 function resolveMaxToolLength(value) {
   if (typeof value !== "number" || !Number.isFinite(value)) return DEFAULT_MAX_TOOL_LENGTH;
@@ -379,12 +383,12 @@ function cutStringField(container, key, opts) {
 }
 
 // Anthropic 的 user 消息：tool_result 块，字符串或 text 数组，跳过 is_error。
-function cutAnthropicItem(item, opts) {
+function cutAnthropicItem(item, opts, keep) {
   if (!record(item) || item.role !== "user" || !Array.isArray(item.content)) return item;
   if (signed(item) || item.content.length > MAX_BLOCKS) return item;
   let changed = false;
   const content = item.content.map((block) => {
-    if (!record(block) || block.type !== "tool_result" || signed(block)) return block;
+    if (!record(block) || block.type !== "tool_result" || signed(block) || keep.has(block)) return block;
     if (block.is_error === true) return block; // 错误输出不碰
     const inner = block.content;
     if (typeof inner === "string") {
@@ -406,15 +410,15 @@ function cutAnthropicItem(item, opts) {
 }
 
 // Chat 的 role:"tool" 消息，content 为字符串。
-function cutChatItem(item, opts) {
-  if (!record(item) || item.role !== "tool" || typeof item.content !== "string" || signed(item)) return item;
+function cutChatItem(item, opts, keep) {
+  if (!record(item) || item.role !== "tool" || typeof item.content !== "string" || signed(item) || keep.has(item)) return item;
   const replaced = cutStringField(item, "content", opts);
   return replaced || item;
 }
 
 // OpenAI Responses 的 function_call_output：output 为字符串或 text 数组。
-function cutResponsesItem(item, opts) {
-  if (!record(item) || item.type !== "function_call_output" || signed(item)) return item;
+function cutResponsesItem(item, opts, keep) {
+  if (!record(item) || item.type !== "function_call_output" || signed(item) || keep.has(item)) return item;
   const output = item.output;
   if (typeof output === "string") {
     const replaced = cutStringField(item, "output", opts);
@@ -477,8 +481,8 @@ function cutGeminiFunctionResponse(resp, opts) {
   return nextResp;
 }
 
-function cutGeminiItem(item, opts) {
-  if (!record(item) || !Array.isArray(item.parts) || signed(item)) return item;
+function cutGeminiItem(item, opts, keep) {
+  if (!record(item) || !Array.isArray(item.parts) || signed(item) || keep.has(item)) return item;
   if (item.parts.length > MAX_BLOCKS) return item;
   let changed = false;
   const parts = item.parts.map((part) => {
@@ -498,11 +502,11 @@ function cutGeminiItem(item, opts) {
   return changed ? { ...item, parts } : item;
 }
 
-function cutItem(proto, item, opts) {
-  if (proto === "chat") return cutChatItem(item, opts);
-  if (proto === "anthropic") return cutAnthropicItem(item, opts);
-  if (proto === "responses") return cutResponsesItem(item, opts);
-  if (proto === "gemini") return cutGeminiItem(item, opts);
+function cutItem(proto, item, opts, keep) {
+  if (proto === "chat") return cutChatItem(item, opts, keep);
+  if (proto === "anthropic") return cutAnthropicItem(item, opts, keep);
+  if (proto === "responses") return cutResponsesItem(item, opts, keep);
+  if (proto === "gemini") return cutGeminiItem(item, opts, keep);
   return item;
 }
 
@@ -581,7 +585,10 @@ function withRows(body, proto, rows) {
 }
 
 // 入口。仅改写历史中（最后一条 model 条目之前）的工具结果文本字段；无改写返回 undefined。
-export function historyTrim(body, proto, rawOptions) {
+export function historyTrim(body, proto, rawOptions, guard) {
+  // `guard` is present only when historyPrune is on: it names the rows a live in-request reference
+  // still needs verbatim. Trim then leaves those rows alone; with prune off it is undefined and the
+  // 0.3.1 trim behaviour is unchanged (all fields are protected only by the checks above).
   const opts = resolveOptions(rawOptions, proto);
   if (!opts) return undefined;
   const rows = rowsOf(body, proto);
@@ -593,7 +600,8 @@ export function historyTrim(body, proto, rawOptions) {
   let changed = false;
   const out = rows.map((item, index) => {
     if (index >= start) return item; // 当前轮不碰
-    let next = cutItem(proto, item, opts);
+    if (guard && guard.pinnedRows.has(index)) return item;
+    let next = cutItem(proto, item, opts, NO_KEEP);
     if (opts.foldBlankLines) next = foldItem(proto, next);
     if (next !== item) changed = true;
     return next;

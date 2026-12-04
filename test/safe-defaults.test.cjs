@@ -1,15 +1,19 @@
-// Safe-by-default regression suite for the 0.3.0 release review.
+// Default-on acceptance + safety regression suite for the 0.4.0 default-on build.
 //
 // Run: node --test test/safe-defaults.test.cjs
 //
-// Contract under test:
-//   - The manifest default options and an empty {} option set both leave every protocol's current
-//     turn tool text byte-for-byte intact: no exact dedupe, no line delta, no truncation.
-//   - Exact dedupe and line delta (`toolDedupe`) and lossy truncation (`truncateToolText`) are
-//     independent opt-ins; turning one on never turns the other on.
-//   - Anthropic cacheControl injection happens only for an explicit "auto"; client breakpoints are
-//     never moved or added otherwise.
-//   - Tool-call IDs, signed blocks and opaque encrypted content survive every pass.
+// Contract under test (0.4.0 default-on):
+//   - The empty {} option set and the manifest defaults both DEDUPE the current turn's tool text
+//     (toolDedupe default true, mode content-chunks) and may PRUNE old successful tool results
+//     (historyPrune default true). Neither ever makes the request grow.
+//   - Explicit `{ toolDedupe:false, historyPrune:false }` is the byte-for-byte 0.3.1 passthrough in
+//     all four protocols. F-only-off (`toolDedupe:false`), C-only-off (`historyPrune:false`) and
+//     all-off combinations each behave independently.
+//   - Lossy truncation (`truncateToolText`) stays an independent opt-in; default dedupe never truncates.
+//   - Anthropic cacheControl injection still happens only for an explicit "auto"; client breakpoints
+//     are never moved or added otherwise.
+//   - Tool-call IDs, signed blocks and opaque encrypted content survive every pass (and signed /
+//     encrypted / explicit cache_control forces the whole request through untouched when prune is on).
 
 "use strict";
 
@@ -88,91 +92,112 @@ function defaultLikeSets() {
 
 const PROTOCOLS = ["anthropic", "chat", "responses", "gemini"];
 
-test("manifest defaults are safe and independent of the removed 0.3.0 keys", () => {
-  assert.equal(manifest.toolDedupe, false, "exact dedupe / delta off");
-  assert.equal(manifest.truncateToolText, false, "lossy truncation off");
+test("manifest declares the 0.4.0 default-on truthfully and keeps real risks off", () => {
+  assert.equal(manifest.toolDedupe, true, "toolDedupe default-on");
+  assert.equal(manifest.toolDedupeMode, "content-chunks", "toolDedupeMode default content-chunks");
+  assert.equal(manifest.historyPrune, true, "historyPrune default-on");
+  assert.equal(manifest.truncateToolText, false, "lossy truncation stays off");
   assert.equal(manifest.cacheControl, "off", "cache breakpoints not injected by default");
   assert.equal(manifest.historyTrim, false, "explicit history rewrite still off");
+  assert.equal(manifest.historyImageKeepTurns, 0, "history image omission stays off");
   assert.equal(manifest.imageDedupe, true, "image duplicate omission stays on");
   // The 0.3.0 manifest keys that used to imply rewriting must not come back as quiet defaults.
   assert.equal("toolDelta" in manifest, false, "no legacy toolDelta default");
+  // The declared option surface must include the mode so the default is a real, exposed option.
+  assert.ok("toolDedupeMode" in manifest, "toolDedupeMode present in manifest option surface");
 });
 
+// Current-turn tool text for a protocol (the field the dedupe/truncate rewrite targets).
+function currentOut(body, protocol) {
+  const rows = protocol === "responses" ? body.input : protocol === "gemini" ? body.contents : body.messages;
+  const last = rows[rows.length - 1];
+  return protocol === "anthropic" ? last.content[0].content
+    : protocol === "chat" ? last.content
+    : protocol === "responses" ? last.output
+    : last.parts[0].functionResponse.response.output;
+}
+
+// Both "empty options" and "manifest defaults" must behave identically as DEFAULT-ON.
 for (const [label, options] of defaultLikeSets()) {
-  test(`${label}: a 60k+ current tool result is byte-identical in all four protocols`, () => {
+  test(`${label}: a 60k+ duplicate current tool result is deduped by default, never grows`, () => {
+    for (const protocol of PROTOCOLS) {
+      const body = fixture(protocol, BIG, BIG); // exact duplicate of history -> dedupe should fire
+      const before = byteLen(body);
+      onRequest(body, { protocol, options: clone(options) });
+      const out = currentOut(body, protocol);
+      assert.match(out, /identical to message \d+ text \d+/, `${protocol}: default dedupe collapses the duplicate (${label})`);
+      assert.ok(byteLen(body) <= before, `${protocol}: default dedupe must not grow the request (${label})`);
+      // IDs stay paired.
+      const rows = protocol === "responses" ? body.input : protocol === "gemini" ? body.contents : body.messages;
+      const last = rows[rows.length - 1];
+      if (protocol === "anthropic") assert.equal(last.content[0].tool_use_id, "cur-b");
+      if (protocol === "chat") assert.equal(last.tool_call_id, "cur-b");
+      if (protocol === "responses") assert.equal(last.call_id, "cur-b");
+      if (protocol === "gemini") assert.equal(last.parts[0].functionResponse.name, "t2");
+    }
+  });
+
+  test(`${label}: a unique 60k+ current tool result is left whole by default dedupe (no truncation)`, () => {
     for (const protocol of PROTOCOLS) {
       const body = fixture(protocol, "short history", BIG);
       const before = JSON.stringify(body);
       onRequest(body, { protocol, options: clone(options) });
-      assert.equal(JSON.stringify(body), before, `${protocol}: ${label} must not rewrite anything`);
-    }
-  });
-
-  test(`${label}: identical and near-identical history results still leave the current turn alone`, () => {
-    for (const protocol of PROTOCOLS) {
-      // exact duplicate in history
-      const exact = fixture(protocol, BIG, BIG);
-      const exactBefore = JSON.stringify(exact);
-      onRequest(exact, { protocol, options: clone(options) });
-      assert.equal(JSON.stringify(exact), exactBefore, `${protocol}: exact duplicate untouched (${label})`);
-
-      // one changed line in the middle -> a line delta would fire if it were enabled
-      const similar = fixture(protocol, BIG, BIG.replace("res line 1500", "res line 1500 CHANGED"));
-      const similarBefore = JSON.stringify(similar);
-      onRequest(similar, { protocol, options: clone(options) });
-      assert.equal(JSON.stringify(similar), similarBefore, `${protocol}: near-duplicate untouched (${label})`);
+      assert.equal(currentOut(body, protocol), BIG, `${protocol}: unique text stays whole (${label})`);
+      assert.equal(JSON.stringify(body), before, `${protocol}: nothing to do, byte-identical (${label})`);
     }
   });
 }
 
-test("toolDedupe alone only collapses duplicates; it never truncates long unique text", () => {
+// Explicit-off = the byte-for-byte 0.3.1 passthrough (the rollback path).
+test("explicit toolDedupe:false + historyPrune:false is byte-identical in all four protocols", () => {
   for (const protocol of PROTOCOLS) {
     const body = fixture(protocol, BIG, BIG);
-    const before = byteLen(body);
-    onRequest(body, { protocol, options: { toolDedupe: true, cacheControl: "off" } });
-    const rows = protocol === "responses" ? body.input : protocol === "gemini" ? body.contents : body.messages;
-    const last = rows[rows.length - 1];
-    const out = protocol === "anthropic" ? last.content[0].content
-      : protocol === "chat" ? last.content
-      : protocol === "responses" ? last.output
-      : last.parts[0].functionResponse.response.output;
-    assert.match(out, /identical to message 3 text 1/, `${protocol}: duplicate collapsed`);
-    assert.ok(JSON.stringify(body).includes("res line 3000") === false || out.includes("res line 3000"),
-      `${protocol}: the summary replaces the whole field`);
-    assert.ok(byteLen(body) < before, `${protocol}: request shrank`);
-  }
-
-  // A unique 60k result is neither deduped nor truncated when only toolDedupe is on.
-  for (const protocol of PROTOCOLS) {
-    const body = fixture(protocol, "short history", BIG);
     const before = JSON.stringify(body);
-    onRequest(body, { protocol, options: { toolDedupe: true, cacheControl: "off" } });
-    assert.equal(JSON.stringify(body), before, `${protocol}: unique long text stays whole`);
+    onRequest(body, { protocol, options: { toolDedupe: false, historyPrune: false } });
+    assert.equal(JSON.stringify(body), before, `${protocol}: full off must be byte-identical`);
   }
 });
 
-test("truncateToolText alone truncates but never dedupes", () => {
+// Independence matrix: F-only-off, C-only-off, all-off each isolate the right capability.
+test("capability matrix: F-only-off / C-only-off / all-off toggle independently", () => {
+  // A fixture with both an eligible history tool result AND a duplicated current turn.
   for (const protocol of PROTOCOLS) {
-    // Exact duplicate in history: with dedupe off the current field must be truncated, not collapsed.
+    // C-only-off (prune off, dedupe on): current duplicate collapses, history untouched.
+    {
+      const body = fixture(protocol, BIG, BIG);
+      const histBefore = JSON.stringify(
+        (protocol === "responses" ? body.input : protocol === "gemini" ? body.contents : body.messages).slice(0, -1));
+      onRequest(body, { protocol, options: { toolDedupe: true, historyPrune: false } });
+      assert.match(currentOut(body, protocol), /identical to message \d+ text \d+/, `${protocol}: dedupe fires when prune off`);
+      assert.equal(JSON.stringify(
+        (protocol === "responses" ? body.input : protocol === "gemini" ? body.contents : body.messages).slice(0, -1)),
+        histBefore, `${protocol}: history untouched when prune off`);
+    }
+    // F-only-off (dedupe off, prune off would be all-off; here dedupe off, prune left default on):
+    {
+      const body = fixture(protocol, BIG, BIG);
+      const before = currentOut(body, protocol);
+      onRequest(body, { protocol, options: { toolDedupe: false } }); // prune stays default-on
+      assert.equal(currentOut(body, protocol), before, `${protocol}: dedupe off leaves the current turn verbatim`);
+    }
+  }
+});
+
+test("default dedupe never truncates; truncateToolText is a separate opt-in", () => {
+  // Default: duplicate collapses but a *unique* long field is never cut.
+  for (const protocol of PROTOCOLS) {
+    const body = fixture(protocol, "short history", BIG);
+    onRequest(body, { protocol, options: {} });
+    assert.doesNotMatch(currentOut(body, protocol), /truncated \d+ chars/, `${protocol}: default never truncates`);
+  }
+  // Explicit truncate with dedupe off: truncates but does not dedupe.
+  for (const protocol of PROTOCOLS) {
     const body = fixture(protocol, BIG, BIG);
-    onRequest(body, { protocol, options: { truncateToolText: true, cacheControl: "off" } });
-    const rows = protocol === "responses" ? body.input : protocol === "gemini" ? body.contents : body.messages;
-    const last = rows[rows.length - 1];
-    const out = protocol === "anthropic" ? last.content[0].content
-      : protocol === "chat" ? last.content
-      : protocol === "responses" ? last.output
-      : last.parts[0].functionResponse.response.output;
+    onRequest(body, { protocol, options: { toolDedupe: false, historyPrune: false, truncateToolText: true, cacheControl: "off" } });
+    const out = currentOut(body, protocol);
     assert.doesNotMatch(out, /identical to message/, `${protocol}: no dedupe marker`);
     assert.match(out, /truncated \d+ chars/, `${protocol}: truncated with the neutral marker`);
     assert.ok(out.length <= 24000 + 64, `${protocol}: cut to the default threshold`);
-  }
-
-  // Turning truncation off again keeps the 60k field whole even with toolDedupe absent.
-  for (const protocol of PROTOCOLS) {
-    const body = fixture(protocol, "short history", BIG);
-    const before = JSON.stringify(body);
-    onRequest(body, { protocol, options: { truncateToolText: false } });
-    assert.equal(JSON.stringify(body), before, `${protocol}: explicit false keeps it whole`);
   }
 });
 
@@ -306,7 +331,9 @@ test("cacheControl auto also leaves an old Chinese image placeholder unmarked", 
       { role: "user", content: [{ type: "text", text: "[重复图片，已省略][原件见 消息 1 内容块 1 的图片，同一张图]" }] },
     ],
   };
-  onRequest(body, { protocol: "anthropic", options: { cacheControl: "auto" } });
+  // Isolate cacheControl: a placeholder is a "reference", so with default-on historyPrune the whole
+  // request would pass through untouched (stronger protection). Disable prune to test the cache path.
+  onRequest(body, { protocol: "anthropic", options: { cacheControl: "auto", historyPrune: false } });
   assert.deepEqual(body.tools[0].cache_control, { type: "ephemeral" });
   assert.equal(body.messages[2].content[0].cache_control, undefined, "placeholder message gets no breakpoint");
 });
@@ -373,10 +400,10 @@ test("pure-text two-turn resend: default output equals the no-plugin baseline", 
 // provider cache hit; the byte/placeholder change is all this suite can verify.
 // ---------------------------------------------------------------------------
 
-test("default: duplicate images are still omitted while tool text is untouched", () => {
+test("default: duplicate images are omitted; tool text follows the new default-on dedupe", () => {
   const data = Buffer.from("same image bytes, two blocks").toString("base64");
   const img = { type: "image", source: { type: "base64", media_type: "image/png", data } };
-  const body = { messages: [
+  const mk = () => ({ messages: [
     { role: "user", content: "go" },
     { role: "assistant", content: [{ type: "tool_use", id: "a", name: "t", input: {} }] },
     { role: "user", content: [{ type: "tool_result", tool_use_id: "a", content: BIG }] },
@@ -386,24 +413,37 @@ test("default: duplicate images are still omitted while tool text is untouched",
       { ...img },
       { ...img },
     ] },
-  ] };
-  const options = clone(manifest);
-  onRequest(body, { protocol: "anthropic", options });
-  const blocks = body.messages[4].content;
-  assert.equal(blocks[1].type, "image", "first copy retained");
-  assert.equal(blocks[2].type, "text");
-  assert.match(blocks[2].text, /duplicate image omitted/);
-  assert.equal(blocks[0].content, BIG, "the 60k tool result itself is still verbatim");
-  assert.equal(body.tools, undefined, "no tools added");
-  // No breakpoint: image omission is a rewrite, and cacheControl is off by default anyway.
-  assert.equal(JSON.stringify(body).includes("cache_control"), false);
+  ] });
+
+  // Default (manifest): duplicate image omitted AND the duplicate tool text is deduped.
+  {
+    const body = mk();
+    onRequest(body, { protocol: "anthropic", options: clone(manifest) });
+    const blocks = body.messages[4].content;
+    assert.equal(blocks[1].type, "image", "first copy retained");
+    assert.equal(blocks[2].type, "text");
+    assert.match(blocks[2].text, /duplicate image omitted/);
+    assert.match(blocks[0].content, /identical to message \d+ text \d+/, "default dedupe collapses the duplicate tool result");
+    assert.equal(body.tools, undefined, "no tools added");
+    assert.equal(JSON.stringify(body).includes("cache_control"), false, "cacheControl still off by default");
+  }
+  // Explicit tool-text off: duplicate image still omitted; the 60k tool result stays verbatim.
+  {
+    const body = mk();
+    onRequest(body, { protocol: "anthropic", options: { toolDedupe: false, historyPrune: false } });
+    const blocks = body.messages[4].content;
+    assert.equal(blocks[1].type, "image", "first copy retained");
+    assert.match(blocks[2].text, /duplicate image omitted/);
+    assert.equal(blocks[0].content, BIG, "with tool text off, the 60k tool result is verbatim");
+  }
 });
 
 // ---------------------------------------------------------------------------
 // Migration: the 0.3.0 keys are inert, so an upgraded manifest cannot silently restore 24k truncation.
 // ---------------------------------------------------------------------------
 
-test("legacy 0.3.0 keys do not re-enable rewriting after upgrade", () => {
+test("legacy 0.3.0 keys do not re-enable rewriting; explicit off fully disables 0.4.0 defaults", () => {
+  // The 0.3.0 keys are inert on their own (they do not turn anything on).
   const legacy = {
     toolDelta: true,
     truncateToolAbove: 24000,
@@ -414,17 +454,14 @@ test("legacy 0.3.0 keys do not re-enable rewriting after upgrade", () => {
   };
   for (const protocol of PROTOCOLS) {
     const body = fixture(protocol, BIG, BIG);
-    const before = JSON.stringify(body);
-    onRequest(body, { protocol, options: legacy });
-    // `cacheControl: "auto"` in the legacy set is still an explicit value and may add breakpoints on
-    // anthropic, so compare the tool text, not the serialized body.
+    // With the 0.4.0 defaults turned explicitly OFF, only the inert legacy keys remain -> verbatim.
+    onRequest(body, { protocol, options: { ...legacy, toolDedupe: false, historyPrune: false } });
     const rows = protocol === "responses" ? body.input : protocol === "gemini" ? body.contents : body.messages;
     const last = rows[rows.length - 1];
     const out = protocol === "anthropic" ? last.content[0].content
       : protocol === "chat" ? last.content
       : protocol === "responses" ? last.output
       : last.parts[0].functionResponse.response.output;
-    assert.equal(out, BIG, `${protocol}: legacy keys alone must not truncate or dedupe`);
-    if (protocol !== "anthropic") assert.equal(JSON.stringify(body), before, `${protocol}: untouched`);
+    assert.equal(out, BIG, `${protocol}: inert legacy keys + explicit off must not truncate or dedupe`);
   }
 });

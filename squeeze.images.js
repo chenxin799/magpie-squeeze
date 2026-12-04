@@ -144,6 +144,16 @@ function base64OK(data) {
   return /^[A-Za-z0-9+/]+={0,2}$/.test(data);
 }
 
+// A locator must resolve to an inline image that the planner could really use as an origin.
+export function isInlineOrigin(block, proto, spend) {
+  if (!record(block)) return false;
+  const image = imageOf(block, proto);
+  if (!image) return false;
+  spend(2 * image.encoded.length + 1);
+  const data = image.encoded.slice(image.start);
+  return base64OK(data) && canonicalKey(data) !== null;
+}
+
 function toolResultParts(block, depth, pruning) {
   if (depth >= MAX_TOOL_DEPTH || !Array.isArray(block.content) || !cacheControlOK(block.cache_control)
     || !only(block, ["type", "tool_use_id", "content", "is_error", "cache_control"])) return null;
@@ -342,7 +352,7 @@ function historyPolicy(body, items, proto, keep, chars) {
 
 // Replace old inline images in place. A request carrying a cache breakpoint or an unknown repeat
 // locator is left intact. Recognized locators pin just their original, including across host stages.
-export function replaceHistoryImages(body, protocol, options) {
+export function replaceHistoryImages(body, protocol, options, guard) {
   if (!record(body)) return 0;
   const keep = keepTurns(options, protocol);
   if (!keep) return 0;
@@ -358,8 +368,14 @@ export function replaceHistoryImages(body, protocol, options) {
     budget.nodes--;
     const parts = historyParts(items[i], protocol);
     if (!parts) continue;
+    // Replacing an image with a text block shifts the `text K` ordinals of the same message. If a
+    // live text reference points at this row, skip its images so the reference still names the same
+    // text (R2). A locator that resolved to a real image (possibly found in tool args) pins that
+    // exact block so the planner does not omit the original it names (R3).
+    if (guard && guard.textSourceRows.has(i)) continue;
     walk(parts, protocol, budget, (blocks, j, data, _mime, _detail, _error, path) => {
       if (pinned.has((i + 1) + ":" + path) || canonicalKey(data) === null) return;
+      if (guard && guard.imagePins.has(blocks[j])) return;
       const original = blocks[j];
       // One image block becomes one text block. walk() hands us the whole block, so the bridge
       // slot is never spliced into a larger text block or left as a bare URL.

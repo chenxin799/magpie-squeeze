@@ -259,9 +259,28 @@ test("signed/thought blocks in the writable turn are never rewritten", () => {
       ] },
     ],
   };
-  run(body, "anthropic", { truncateToolText: true, truncateToolAbove: 1000 });
+  // Isolate truncateToolText: with historyPrune default-on, a signature anywhere makes the whole
+  // request pass through (stronger protection); disable prune to exercise the truncate path here.
+  run(body, "anthropic", { historyPrune: false, truncateToolText: true, truncateToolAbove: 1000 });
   assert.deepEqual(body.messages[2].content[0], { type: "text", text: "hi", signature: "SIG" });
   assert.ok(body.messages[2].content[1].content.length < 30000, "unsigned tool result still truncated");
+});
+
+test("default-on: a signed block makes historyPrune pass the whole request through (nothing rewritten)", () => {
+  const body = {
+    messages: [
+      { role: "user", content: "go" },
+      { role: "assistant", content: [{ type: "tool_use", id: "b", name: "t", input: {} }] },
+      { role: "user", content: [
+        { type: "text", text: "hi", signature: "SIG" },
+        { type: "tool_result", tool_use_id: "b", content: "Z".repeat(30000) },
+      ] },
+    ],
+  };
+  const before = JSON.stringify(body);
+  run(body, "anthropic", {}); // defaults: historyPrune on => signature forces whole-request passthrough
+  assert.equal(JSON.stringify(body), before, "signed request must be byte-identical under default prune");
+  assert.deepEqual(body.messages[2].content[0], { type: "text", text: "hi", signature: "SIG" });
 });
 
 test("Anthropic error tool_result is preserved whole", () => {
