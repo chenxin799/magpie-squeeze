@@ -3,6 +3,7 @@ import { planImages, isImagePlaceholder, isToolOutputItem, omitDuplicates, repla
 import { historyTrim } from "./squeeze.history.js";
 import { ChunkSearch, hasRewriteMarker } from "./squeeze.chunks.js";
 import { preparePrune, planPrune, pruneEnabled, hasProtectedFields, isPinnedField, PRUNE_PASS } from "./squeeze.prune.js";
+import { pruneToolInputs } from "./squeeze.inputs.js";
 import { signed, visitText } from "./squeeze.text.js";
 
 const TRUNC_SUFFIX = "\n...[truncated]";
@@ -638,10 +639,13 @@ export function onRequest(body, ctx) {
     }
     // Protect every field/row a live in-request reference still needs so neither trim nor prune changes
     // what the reference points at. Trim rewrites a copy-on-write body; prune works on its rows.
-    let trimmed, request = body, pruned = [];
+    let trimmed, request = body, pruned = [], inputPruned = 0;
     if (pruneOn) {
       trimmed = historyTrim(body, proto, o.historyTrim, guard);
       request = trimmed || body;
+      // Tool-call input pruning runs before planPrune so it can pin the superseding Read/Write evidence
+      // rows in `guard` before prune planning decides what to replace.
+      inputPruned = pruneToolInputs(request, proto, o, guard);
       const prerows = proto === "responses" ? request.input : proto === "gemini" ? request.contents : request.messages;
       pruned = planPrune(prerows, proto, guard);
       for (const entry of pruned) entry.obj[entry.key] = entry.marker;
@@ -707,14 +711,14 @@ export function onRequest(body, ctx) {
     // "auto" injects breakpoints: missing options and every other value leave the client's own
     // markers exactly as sent, so installing the plugin never changes cache boundaries on its own.
     // Adding a breakpoint after a real history rewrite would mark a different prefix for caching.
-    if (!historyImages && !trimmed && !pruned.length && !(guard && guard.hasReference) && proto === "anthropic" && o.cacheControl === "auto") {
+    if (!historyImages && !trimmed && !pruned.length && !inputPruned && !(guard && guard.hasReference) && proto === "anthropic" && o.cacheControl === "auto") {
       injectCacheControl(request, workRows[workRows.length - 1], deduped + truncated + imgDeduped === 0);
     }
     // 历史截断可能替换了某些条目/块，把它们写回入参的数组；未改动时 rows、request 与 body 同源，
     // 此赋值是幂等的（无改写）。全部逻辑都作用在 request/workRows 上，最后只需回写一次。
     if (o.debug) console.log("squeeze: " + proto + " dedupe=" + deduped + " truncate=" + truncated
       + " imgDedupe=" + imgDeduped + " historyImages=" + historyImages + " historyTrim=" + (trimmed ? 1 : 0)
-      + " historyPrune=" + pruned.length);
+      + " historyPrune=" + pruned.length + " inputPrune=" + inputPruned);
     if (o.debug && opts.chunks) console.log("squeeze: chunks " + JSON.stringify({ ...opts.chunks.used,
       stopped: opts.chunks.stopped, accepted: opts.chunks.accepted, builtFields: opts.chunks.builtFields }));
     return body;

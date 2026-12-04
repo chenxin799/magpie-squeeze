@@ -24,6 +24,7 @@
     "squeeze.history.js",
     "squeeze.prune.js",
     "squeeze.prune.protocol.js",
+    "squeeze.inputs.js",
     "squeeze.text.js",
     "squeeze.output.js",
     "icon.png",
