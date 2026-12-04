@@ -69,6 +69,12 @@ const ZH_HUNK = /^\[…消息 ([1-9]\d*) 的文本 ([1-9]\d*) 第 ([1-9]\d*)–(
 const IMAGE = /^\[duplicate image omitted\]\[original: (?:message ([1-9]\d*)|this message) content block ([1-9]\d*(?:\/[1-9]\d*)*), same image\]/;
 const ZH_IMAGE = /^\[重复图片，已省略\]\[原件见 (?:消息 ([1-9]\d*) 内容块 |本条消息内容块 )([1-9]\d*(?:\/[1-9]\d*)*) 的图片，同一张图\]/;
 const LOSSY = /^(?:\[history pruned:|\[truncated|\[historical image omitted\]|\[历史图片，已省略\]|\[stale snapshot:|\[input pruned:|\[structured trim:|image left out here:|已截断|【截断)/;
+// Cheap pre-scan for `scan`. Every TOKEN alternative contains at least one of these characters — a
+// bracket or space for the Latin markers, "已" (已省略/已截断), "见" (见消息), "同" (同一张图]) or "【"
+// (【截断). So a long string containing none of them cannot match any marker, and skipping its TOKEN
+// scan cannot change a reference/pin outcome (a real marker still scans and still fails closed). This
+// avoids running the alternation over large base64 image data. The budget is still charged by scan.
+const SCAN_GATE = /[[\] 已见同【]/;
 
 // Uses the exact delta writer's ordinal traversal (including its error exclusions). The separate
 // outer JSON walk finds marker *carriers* even in errors, tool args, system or protected metadata.
@@ -138,6 +144,11 @@ function checkReferences(body, rows, proto, spend, budget) {
   // field it sits in (when that field belongs to a row) and never aborts the whole request.
   function scan(text, carrier, obj, key) {
     spend(1 + text.length);
+    // A long string with none of the marker characters (SCAN_GATE) cannot match any TOKEN alternative,
+    // so skip the alternation — this is the expensive part on large base64 image payloads. Only a
+    // scan that could never match is skipped; a real marker still scans and still fails closed below.
+    // The budget above is unchanged, so reference/budget pass-through semantics stay identical.
+    if (text.length > 4096 && !SCAN_GATE.test(text)) return;
     TOKEN.lastIndex = 0;
     let hit;
     while ((hit = TOKEN.exec(text))) {

@@ -6,10 +6,13 @@ import { ChunkSearch, hasRewriteMarker } from "./squeeze.chunks.js";
 import { preparePrune, planPrune, pruneEnabled, hasProtectedFields, isPinnedField, isProtectedObj, PRUNE_PASS } from "./squeeze.prune.js";
 import { foldSnapshots } from "./squeeze.snapshots.js";
 import { pruneToolInputs } from "./squeeze.inputs.js";
-import { measureWireBytes, recordMetrics } from "./squeeze.metrics.js";
+import { measureWireBytes, estimateJsonBytes, recordMetrics } from "./squeeze.metrics.js";
 import { signed, visitText } from "./squeeze.text.js";
 
 const TRUNC_SUFFIX = "\n...[truncated]";
+// Above this body size `metrics` reports an estimated 0 instead of two full serialize+UTF-8 passes;
+// `metricsLog`/`debug` stage counts remain exact. Keeps the default-on metrics safe on large requests.
+const METRICS_EXACT_MAX_BYTES = 256 * 1024;
 const ANCHOR = 48;
 const NL = String.fromCharCode(10);
 const PER_ANCHOR = 4;
@@ -672,8 +675,18 @@ export function onRequest(body, ctx) {
       return;
     }
     // Exact pre-rewrite wire size, only when `metrics` is on. Taken before trim/prune/dedupe mutate
-    // the body so the "before" reflects what the client actually sent.
-    const beforeBytes = o.metrics === true ? measureWireBytes(body) : 0;
+    // the body so the "before" reflects what the client actually sent. Exact bytes are measured only
+    // below the size gate (METRICS_EXACT_MAX_BYTES); a larger body reports an estimated 0 and skips
+    // the full serialize+UTF-8 pass. With `metrics` off (`metricsLog`/`debug` only) both ends stay 0.
+    const metricsOff = o.metrics !== true;
+    const metricsWire = (b) => {
+      if (metricsOff) return { bytes: 0, estimated: false };
+      if (estimateJsonBytes(b) <= METRICS_EXACT_MAX_BYTES) return { bytes: measureWireBytes(b), estimated: false };
+      return { bytes: 0, estimated: true };
+    };
+    const before = metricsWire(body);
+    const beforeBytes = before.bytes;
+    const bytesEstimated = before.estimated;
     // Default-on: this turn's tool text is deduped (content-chunks mode) and old tool results are
     // pruned unless explicitly disabled. Exact dedupe and the line delta share one switch (toolDedupe,
     // default true); lossy truncation has its own opt-in switch (truncateToolText, default off).
@@ -715,9 +728,11 @@ export function onRequest(body, ctx) {
       const imgDedupe = imageOnlyPass(body, proto, o, guard);
       if (o.debug) console.log("squeeze: " + proto + " protected=historyPrune image-only dedupe=" + imgDedupe);
       if (metricsOn) {
-        const afterBytes = o.metrics === true ? measureWireBytes(body) : 0;
-        const saved = o.metrics === true ? Math.max(0, beforeBytes - afterBytes) : 0;
-        recordMetrics({ protocol: proto, beforeBytes, afterBytes, savedBytes: saved,
+        const after = metricsWire(body);
+        const afterBytes = after.bytes;
+        const estimated = bytesEstimated || after.estimated;
+        const saved = estimated ? 0 : Math.max(0, beforeBytes - afterBytes);
+        recordMetrics({ protocol: proto, beforeBytes, afterBytes, savedBytes: saved, estimated,
           skipReason: "protected", rewritten: imgDedupe > 0, stages: { imgDedupe } });
         if (typeof ctx.report === "function") {
           ctx.report(imgDedupe > 0 ? "ready" : "skipped", Math.min(32768, Math.max(0, Math.round(saved))));
@@ -841,12 +856,15 @@ export function onRequest(body, ctx) {
     if (o.debug && opts.chunks) console.log("squeeze: chunks " + JSON.stringify({ ...opts.chunks.used,
       stopped: opts.chunks.stopped, accepted: opts.chunks.accepted, builtFields: opts.chunks.builtFields }));
     if (metricsOn) {
-      const afterBytes = o.metrics === true ? measureWireBytes(body) : 0;
-      // Exact (bytes) only when `metrics` measured both ends; otherwise a delta derived from what the
-      // stages reported, so `metricsLog`/`debug` stay cheap and never touch a second full body.
+      const after = metricsWire(body);
+      const afterBytes = after.bytes;
+      const estimated = bytesEstimated || after.estimated;
+      // Exact (bytes) only when `metrics` measured both ends below the size gate; otherwise a delta
+      // derived from what the stages reported, so `metricsLog`/`debug` stay cheap and never touch a
+      // second full body. An estimated (large) body reports 0 saved so it is never mistaken for exact.
       const stageHits = deduped + truncated + imgDeduped + pruned.length + folded + inputPruned
         + (structured ? 1 : 0) + (historyImages ? 1 : 0) + (trimmed ? 1 : 0);
-      const saved = o.metrics === true
+      const saved = (!metricsOff && !estimated)
         ? Math.max(0, beforeBytes - afterBytes)
         : Math.max(0, stageHits);
       const written = stageHits > 0;
@@ -863,11 +881,11 @@ export function onRequest(body, ctx) {
         inputPrune: inputPruned,
       };
       recordMetrics({ protocol: proto, beforeBytes, afterBytes, savedBytes: saved, rewritten: written,
-        skipReason, stages });
+        skipReason, stages, estimated });
       if (o.metricsLog === true || o.debug === true) {
         // 单行 JSON 摘要：仅协议、字节量、阶段计数与跳过原因，绝不含用户文本或密钥。
         console.log("squeeze: metrics " + JSON.stringify({ protocol: proto, beforeBytes, afterBytes, savedBytes: saved,
-          stages, skipReason }));
+          stages, skipReason, ...(estimated ? { estimated: true } : {}) }));
       }
       if (typeof ctx.report === "function") {
         ctx.report(saved > 0 ? "ready" : "skipped", Math.min(32768, Math.max(0, Math.round(saved))));
@@ -879,6 +897,12 @@ export function onRequest(body, ctx) {
     if (metricsOn) {
       const reason = e && e.code === PRUNE_PASS ? "prune_pass" : "error";
       recordMetrics({ protocol: ctx && ctx.protocol, skipReason: reason });
+      // Also emit the single-line summary for a pass-through so the reason is visible without a
+      // snapshot scrape. It carries only protocol + skipReason — never any user text or secret.
+      const co = ctx && ctx.options;
+      if (co && (co.metricsLog === true || co.debug === true)) {
+        console.log("squeeze: metrics " + JSON.stringify({ protocol: ctx && ctx.protocol, skipReason: reason }));
+      }
       if (typeof ctx.report === "function") ctx.report("skipped", 0);
     }
   }
