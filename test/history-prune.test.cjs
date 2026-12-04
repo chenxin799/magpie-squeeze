@@ -12,7 +12,8 @@
 //     explicit cache_control, already-marked text, and originals pinned by diff markers or image
 //     locators.
 //   - Success evidence is required: protocol "completed" and a bare result are not success; explicit
-//     success (is_error:false, JSON exit_code 0, ok/success/error:false, status whitelist) is.
+//     success (Anthropic is_error:false or is_error omitted, JSON exit_code 0, ok/success/error:false,
+//     status whitelist) is.
 //   - Idempotent: a second pass changes nothing; markers are one ASCII line and never lengthen the
 //     JSON wire.
 //   - Middleware wiring: historyPrune off is byte-identical; on it shrinks, keeps tool IDs, protects
@@ -139,20 +140,68 @@ test("threshold: below triggerBytes nothing changes; at it, the oldest results g
 // 2. Success evidence
 // ---------------------------------------------------------------------------
 
-test("anthropic: explicit is_error:false prunes; missing or true does not", () => {
+test("anthropic: explicit is_error:false and omitted is_error prune; true and invalid values do not", () => {
   // Two history turns: the second is the protected latest complete one, the first is the candidate.
   const pruned = anth([BIG, BIG], { 0: false, 1: false });
   assert.equal(pruneHistory(pruned, "anthropic", ON), 1);
   assert.match(pruned.messages[2].content[0].content, MARK);
   assert.equal(pruned.messages[4].content[0].content, BIG, "latest history turn kept");
 
-  const missing = anth([BIG, BIG], { 0: undefined, 1: false });
-  assert.equal(pruneHistory(missing, "anthropic", ON), 0, "missing is_error is unknown, keep");
-  assert.equal(missing.messages[2].content[0].content, BIG);
+  // Anthropic omits is_error on success, so omission is a success signal too.
+  const omitted = anth([BIG, BIG], { 0: undefined, 1: false });
+  assert.equal(pruneHistory(omitted, "anthropic", ON), 1, "omitted is_error is protocol success");
+  assert.match(omitted.messages[2].content[0].content, MARK);
+  assert.equal(omitted.messages[2].content[0].content, "[history pruned: " + BIG.length
+    + ' chars from tool "bash"; success: is_error false]');
+  assert.equal(omitted.messages[4].content[0].content, BIG, "latest history turn kept");
+
+  // The current turn is protected whether or not is_error is present.
+  const currentOmitted = anth([BIG, BIG], { 0: false, 1: false });
+  delete currentOmitted.messages[6].content[0].is_error;
+  assert.equal(pruneHistory(currentOmitted, "anthropic", ON), 1);
+  assert.equal(currentOmitted.messages[6].content[0].content, "current result");
 
   const failed = anth([BIG, BIG], { 0: true, 1: false });
   assert.equal(pruneHistory(failed, "anthropic", ON), 0, "is_error:true kept");
   assert.equal(failed.messages[2].content[0].content, BIG);
+
+  // Only `false` or an omitted key is success; any other value is not evidence of success.
+  for (const bad of ["false", 1, 0, null, "true"]) {
+    const body = anth([BIG, BIG], { 0: bad, 1: false });
+    assert.equal(pruneHistory(body, "anthropic", ON), 0, `is_error:${JSON.stringify(bad)} kept`);
+    assert.equal(body.messages[2].content[0].content, BIG);
+  }
+});
+
+test("anthropic: omitted is_error with a failure payload is still vetoed", () => {
+  // Only a plain successful text result prunes: payload-level vetoes override the protocol signal.
+  const vetoes = [
+    JSON.stringify({ exit_code: 1, stdout: BIG }),
+    JSON.stringify({ ok: false, output: BIG }),
+    JSON.stringify({ error: "boom", stdout: BIG }),
+    JSON.stringify({ status: "failed", output: BIG }),
+  ];
+  for (const text of vetoes) {
+    const body = anth([text, BIG], { 0: undefined, 1: undefined });
+    assert.equal(pruneHistory(body, "anthropic", ON), 0, `kept verbatim: ${text.slice(0, 40)}`);
+    assert.equal(body.messages[2].content[0].content, text);
+  }
+  // A payload with no evidence of its own now inherits the protocol success.
+  const plain = anth([JSON.stringify({ stdout: BIG }), BIG], { 0: undefined, 1: undefined });
+  assert.equal(pruneHistory(plain, "anthropic", ON), 1);
+  assert.match(plain.messages[2].content[0].content, MARK);
+});
+
+test("anthropic: omitted is_error with an array of text blocks prunes; an image block protects it", () => {
+  const ok = anth([[{ type: "text", text: BIG }], BIG], { 0: undefined, 1: undefined });
+  assert.equal(pruneHistory(ok, "anthropic", ON), 1);
+  assert.equal(ok.messages[2].content[0].content.length, 1, "array shape kept");
+  assert.match(ok.messages[2].content[0].content[0].text, MARK);
+
+  const mixed = anth([[{ type: "image", source: { type: "base64", media_type: "image/png", data: "aGk=" } },
+    { type: "text", text: BIG }], BIG], { 0: undefined, 1: undefined });
+  assert.equal(pruneHistory(mixed, "anthropic", ON), 0, "mixed image+text result stays protected");
+  assert.equal(mixed.messages[2].content[0].content[1].text, BIG);
 });
 
 test("JSON results: exit_code 0 prunes; non-zero, error, or no evidence does not", () => {

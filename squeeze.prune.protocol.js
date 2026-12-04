@@ -263,8 +263,11 @@ export function collectResults(rows, proto, spend) {
           if (item.role === "assistant" && b.type === "tool_use") addCall("tool_use", b.id, b.name, rowSafe && flagsSafe(b, toolUseKeys, spend));
           else if (item.role === "user" && b.type === "tool_result") {
             resultRow = true;
-            const valid = rowSafe && flagsSafe(b, anthKeys, spend) && (!own(b, "is_error") || b.is_error === false);
-            const r = addResult("tool_use", b.tool_use_id, undefined, valid, b.is_error === false ? "is_error false" : null);
+            // Anthropic omits `is_error` on success and only sets it on error; `false` is an explicit
+            // form of the same signal. Any other value (true, "false", 1, null) is unknown or a failure.
+            const succeeded = b.is_error === undefined || b.is_error === false;
+            const valid = rowSafe && flagsSafe(b, anthKeys, spend) && succeeded;
+            const r = addResult("tool_use", b.tool_use_id, undefined, valid, succeeded ? "is_error false" : null);
             content(r, b, "content");
           } else if (b.type !== "text" && b.type !== "image") unsupported();
         }
