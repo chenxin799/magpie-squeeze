@@ -1,28 +1,75 @@
-<p align="center"><img src="icon.png" width="120" height="120" alt="magpie-squeeze"></p>
+<div align="center">
 
-# magpie-squeeze
+<img src="icon.png" width="132" height="132" alt="magpie-squeeze">
 
-**在 Magpie 网关里，把「同一张图、同一段工具输出」只发一次。** 上传图片先压小再转发；本轮重复的图、重复的工具结果、越堆越大的旧工具输出，都在发往上游前收掉大部分字节——对话上下文长得更慢，上行更省。
+# 🐟 magpie-squeeze
 
-[![npm](https://img.shields.io/npm/v/magpie-squeeze.svg)](https://www.npmjs.com/package/magpie-squeeze)
-[![magpie 社区插件](https://img.shields.io/badge/magpie-community-blueviolet.svg)](https://usemagpie.ai/docs/plugins)
-[![license: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+### 在 Magpie 网关，把「同一张图、同一段工具输出」只发一次。
 
-一句话分清它做什么、不做什么：
+**一个给 Magpie 网关用的上下文减重插件。**<br>
+图片在发往上游前用 `sharp` 真解码重编码，本轮重复的图换成占位符；<br>
+工具文本按内容分块去重、旧工具结果按预算收掉——对话长得更慢，上行更省。
 
-- ✅ **默认就压图**：过大的上传图用 `sharp` 真解码重编码（截图还走全分辨率无损），本轮完全相同的图换成带原图位置的占位符。
-- ✅ **默认就去重工具文本**：本轮工具结果里和历史重复的行、整体位移的整块内容，按内容分块比对后省掉（`toolDedupe`，content-chunks 模式）。
-- ✅ **默认就清理旧工具输出**：请求里旧工具结果越堆越大时，从最早的、能明确判定成功的旧结果开始换成一行标记（`historyPrune`）。
-- ⛔ **不动你没要求的东西**：有损截断（`truncateToolText`）默认关；历史图片默认不删（`historyImageKeepTurns: 0`）；`cacheControl` 默认 `off`，不会动客户端已有的缓存边界。
-- ↩️ **一键退回逐字节原样**：`{"toolDedupe":false,"historyPrune":false}`。
+[![npm](https://img.shields.io/npm/v/magpie-squeeze?color=111111&logo=npm&logoColor=white)](https://www.npmjs.com/package/magpie-squeeze)
+[![downloads](https://img.shields.io/npm/dm/magpie-squeeze?color=111111)](https://www.npmjs.com/package/magpie-squeeze)
+[![magpie](https://img.shields.io/badge/magpie-community%20plugin-blueviolet)](https://usemagpie.ai/docs/plugins)
+[![license](https://img.shields.io/badge/license-MIT-111111)](LICENSE)
+[![platform](https://img.shields.io/badge/Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-x64-4F46E5)](#)
 
-> ⚠️ 诚实提示：文本改写会改变发往上游的字节，客户端下一轮重发原文时，可能从被改写那条起拿不到前缀缓存命中。单次变小的收益和下一轮缓存复用，需要按供应商返回的 usage 自己权衡。本插件不承诺「省账单」。
+**[快速开始](#-快速开始)** &nbsp;·&nbsp; **[适合你吗](#-squeeze-适合你吗)** &nbsp;·&nbsp; **[它怎么工作](#-它怎么工作)** &nbsp;·&nbsp; **[选项](#选项)** &nbsp;·&nbsp; **[支持的协议](#支持的协议)** &nbsp;·&nbsp; **[版本记录](#040预览未发布到-npm)**
 
-## 为什么需要它
+> **⚠️ 诚实提示：** 文本改写会改变发往上游的字节。客户端下一轮重发原文时，可能从被改写那条起拿不到前缀缓存命中；单次变小的收益与下一轮缓存复用需要按供应商返回的 usage 自行权衡。本插件不承诺「省账单」。
+
+</div>
+
+<br>
+
+## 🎯 Squeeze 适合你吗？
 
 Agent 模式下一轮工具调用几十次，每次客户端把整个历史重发一遍：一张 4MB 的截图、一段 3 万字没变的 `git diff`、一个早就不看了的构建日志，全都跟着上行。Magpie 网关是这些请求必经的一站——在这里做压缩，客户端、模型、订阅都不用改。
 
-Squeeze 就是这一站上的「减重工」。图片在 Bun 异步钩子里用 `sharp` 真解码重编码；文本在同步中间件里按行比对、按内容块去重、按预算省略。两者共用同一套图片块识别规则，且只碰「确定安全」的部分。
+- **✅ 默认就压图。** 过大的上传图用 `sharp` 真解码重编码；低密度 PNG 截图走全分辨率无损；本轮完全相同的图换成带原图位置的占位符。
+- **✅ 默认就去重工具文本。** 本轮工具结果里和历史重复的行、整体位移的整块内容，按内容分块比对后省掉（`toolDedupe`，`content-chunks` 模式）。
+- **✅ 默认就清理旧工具输出。** 请求里旧工具结果越堆越大时，从最早的、能明确判定成功的旧结果开始换成一行标记（`historyPrune`）。
+- **⛔ 不动你没要求的东西。** 有损截断（`truncateToolText`）默认关；历史图片默认不删（`historyImageKeepTurns: 0`）；`cacheControl` 默认 `off`，不碰客户端已有的缓存边界。
+- **↩️ 一键退回逐字节原样。** `{"toolDedupe":false,"historyPrune":false}`。
+
+如果你只想「把发出去的字节变少、又不想让模型少看内容」，装了它基本就够；如果你要的是改写后仍能逐字还原，就只开图片那部分，文本改写保持关闭。
+
+## 🧩 它怎么工作
+
+```
+客户端  ──►  Magpie 网关  ──►  供应商
+                 ├─ Bun 异步钩子（sharp 真解码）
+                 │    · 识别本轮上传的图片
+                 │    · 过大就重编码，截图走无损
+                 ├─ 同步中间件（moejs，无 I/O）
+                 │    · 本轮重复图片 → 占位符
+                 │    · 工具文本：分块去重 / 按预算省略旧结果
+                 └─ 只在「确定安全」处动手，其余逐字保留
+```
+
+两个阶段共用同一套图片块与文本块识别规则：钩子负责需要真实解码的图片，中间件负责同步可完成的文本去重与省略。
+
+## 🚀 快速开始
+
+```bash
+# 作为本地文件夹使用时，先装一次依赖（sharp 是唯一运行时依赖）
+cd magpie-squeeze
+npm install --omit=dev      # 或 bun add sharp
+
+# 加到 magpie（第一次添加会准备 Bun 宿主）
+magpie plugin add ./magpie-squeeze
+magpie plugin --json        # 确认 middleware / hooks 都加载成功
+```
+
+装好后默认就生效：压图、去重本轮工具文本、清理旧工具结果。要退回逐字节原样：
+
+```bash
+magpie plugin options magpie-squeeze '{"toolDedupe":false,"historyPrune":false}'
+```
+
+详细的安装说明见 [安装](#安装)，全部开关见 [选项](#选项)。
 
 ## 本轮的文本改写、历史与缓存
 
