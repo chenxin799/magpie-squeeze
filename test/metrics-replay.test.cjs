@@ -229,9 +229,13 @@ test("scripts/replay.mjs --json runs the fixture end-to-end with valid JSON, non
     assert.ok(r.beforeBytes >= 0 && r.afterBytes >= 0, "non-negative byte counts");
     assert.equal(r.crashed, false, "no per-turn crash");
   }
-  // The fixture is designed to both rewrite (dedupe + prune) and protect (cache_control/thinking).
-  assert.ok(agg.stages.toolDedupe >= 1, "a dedupe stage fired somewhere");
-  assert.ok(agg.skipReasons.protected >= 1, "a protected skip occurred somewhere");
+  // With 0.5.0 narrowed protection + snapshot folding + cache-aligned prune, turns with
+  // system/tools cache_control and thinking blocks still compress instead of bailing out.
+  assert.ok(agg.savedBytes > 0, "replay achieves positive savings across the session");
+  assert.ok((agg.stages.snapshotFold || 0) + (agg.stages.historyPrune || 0) + (agg.stages.toolDedupe || 0) >= 1,
+    "at least one compression stage fired");
+  assert.equal(agg.skipReasons.protected || 0, 0,
+    "system/tools cache_control and thinking blocks no longer cause whole-request protected skip");
 });
 
 test("scripts/replay.mjs prints a human-readable table by default", () => {
