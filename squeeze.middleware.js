@@ -5,6 +5,7 @@ import { distillToolOutput, structuredTrimHistory } from "./squeeze.structured.j
 import { ChunkSearch, hasRewriteMarker } from "./squeeze.chunks.js";
 import { preparePrune, planPrune, pruneEnabled, hasProtectedFields, isPinnedField, isProtectedObj, PRUNE_PASS } from "./squeeze.prune.js";
 import { foldSnapshots } from "./squeeze.snapshots.js";
+import { pruneToolInputs } from "./squeeze.inputs.js";
 import { measureWireBytes, recordMetrics } from "./squeeze.metrics.js";
 import { signed, visitText } from "./squeeze.text.js";
 
@@ -730,6 +731,9 @@ export function onRequest(body, ctx) {
     // Protect every field/row a live in-request reference still needs so neither trim nor prune changes
     // what the reference points at. Trim rewrites a copy-on-write body; prune works on its rows.
     let trimmed, request = body, pruned = [], structured = false;
+    // Tool-call input pruning runs before structured/trim/planPrune so it can pin superseding
+    // Read/Write evidence rows in `guard` before downstream stages consider rewriting them.
+    const inputPruned = pruneToolInputs(request, proto, o, guard);
     // Tool-aware structured distillation runs on genuinely old history only (strictly before the
     // latest complete turn), never on the current turn or the guarded reference rows. It is a
     // separate opt-in: with `structuredTrim` absent the request path is exactly the 0.4.3 one.
@@ -825,22 +829,23 @@ export function onRequest(body, ctx) {
     // "auto" injects breakpoints: missing options and every other value leave the client's own
     // markers exactly as sent, so installing the plugin never changes cache boundaries on its own.
     // Adding a breakpoint after a real history rewrite would mark a different prefix for caching.
-    if (!historyImages && !trimmed && !folded && !structured && !pruned.length && !(guard && guard.hasReference) && proto === "anthropic" && o.cacheControl === "auto") {
+    if (!historyImages && !trimmed && !folded && !structured && !inputPruned && !pruned.length && !(guard && guard.hasReference) && proto === "anthropic" && o.cacheControl === "auto") {
       injectCacheControl(request, workRows[workRows.length - 1], deduped + truncated + imgDeduped === 0);
     }
     // 历史截断可能替换了某些条目/块，把它们写回入参的数组；未改动时 rows、request 与 body 同源，
     // 此赋值是幂等的（无改写）。全部逻辑都作用在 request/workRows 上，最后只需回写一次。
     if (o.debug) console.log("squeeze: " + proto + " dedupe=" + deduped + " truncate=" + truncated
       + " imgDedupe=" + imgDeduped + " historyImages=" + historyImages + " historyTrim=" + (trimmed ? 1 : 0)
-      + " snapshotFold=" + folded + " structured=" + (structured ? 1 : 0) + " historyPrune=" + pruned.length);
+      + " snapshotFold=" + folded + " structured=" + (structured ? 1 : 0) + " inputPrune=" + inputPruned
+      + " historyPrune=" + pruned.length);
     if (o.debug && opts.chunks) console.log("squeeze: chunks " + JSON.stringify({ ...opts.chunks.used,
       stopped: opts.chunks.stopped, accepted: opts.chunks.accepted, builtFields: opts.chunks.builtFields }));
     if (metricsOn) {
       const afterBytes = o.metrics === true ? measureWireBytes(body) : 0;
       // Exact (bytes) only when `metrics` measured both ends; otherwise a delta derived from what the
       // stages reported, so `metricsLog`/`debug` stay cheap and never touch a second full body.
-      const stageHits = deduped + truncated + imgDeduped + pruned.length + folded + (structured ? 1 : 0)
-        + (historyImages ? 1 : 0) + (trimmed ? 1 : 0);
+      const stageHits = deduped + truncated + imgDeduped + pruned.length + folded + inputPruned
+        + (structured ? 1 : 0) + (historyImages ? 1 : 0) + (trimmed ? 1 : 0);
       const saved = o.metrics === true
         ? Math.max(0, beforeBytes - afterBytes)
         : Math.max(0, stageHits);
@@ -855,6 +860,7 @@ export function onRequest(body, ctx) {
         imgDedupe: imgDeduped,
         snapshotFold: folded,
         structuredTrim: structured ? 1 : 0,
+        inputPrune: inputPruned,
       };
       recordMetrics({ protocol: proto, beforeBytes, afterBytes, savedBytes: saved, rewritten: written,
         skipReason, stages });

@@ -10,7 +10,7 @@ export const SKIP_REASONS = ["none", "not_writable", "protected", "prune_pass", 
 
 export const STAGES = [
   "historyTrim", "historyPrune", "historyImages", "toolDedupe",
-  "truncate", "imgDedupe", "snapshotFold", "structuredTrim",
+  "truncate", "imgDedupe", "snapshotFold", "structuredTrim", "inputPrune",
 ];
 
 const RING_MAX = 64;

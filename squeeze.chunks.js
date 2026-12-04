@@ -30,6 +30,7 @@ const MARKERS = [
   // Tool-aware structured distillation (0.5.0 AC3): an omission marker written by
   // squeeze.structured.js. A field carrying one is never used or rewritten by the chunks search.
   /\.\.\.\[structured trim:/,
+  /\[input pruned: [^\n]*?\]/,
 ];
 // Search the whole field. This runs only at index-build time (or once per rewritten target),
 // always after the field's characters were charged against a budget, so total work is bounded.

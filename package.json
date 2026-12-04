@@ -25,6 +25,7 @@
     "squeeze.snapshots.js",
     "squeeze.prune.js",
     "squeeze.prune.protocol.js",
+    "squeeze.inputs.js",
     "squeeze.text.js",
     "squeeze.structured.js",
     "squeeze.metrics.js",

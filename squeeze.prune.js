@@ -59,7 +59,7 @@ const rowsOf = (b, p) => p === "gemini" ? b.contents : p === "responses" ? b.inp
 // Find *each* reserved fragment, not just the first good marker in a field. The second parser is
 // anchored at that position and only sees a bounded slice. Bare image placeholders cannot name an
 // original. Known lossy markers with no locator just pin their carrier. Unknown forms fail closed.
-const TOKEN = /\[identical to|\[leading |\[trailing |\[\.\.\. message|\[与消息|\[与前文|\[…|\[duplicate image|\[重复图片|\[original:|\[原件见|lines omitted\]|chars omitted\]|, omitted\]|chars repeated from|message [0-9]+ (?:text|content block)|已省略|见消息|同一张图\]|\[history pruned:|\[stale snapshot:|\[truncated|\[historical image omitted\]|\[历史图片，已省略\]|image left out here:|已截断|【截断|\[structured trim:/g;
+const TOKEN = /\[identical to|\[leading |\[trailing |\[\.\.\. message|\[与消息|\[与前文|\[…|\[duplicate image|\[重复图片|\[original:|\[原件见|lines omitted\]|chars omitted\]|, omitted\]|chars repeated from|message [0-9]+ (?:text|content block)|已省略|见消息|同一张图\]|\[history pruned:|\[stale snapshot:|\[input pruned:|\[truncated|\[historical image omitted\]|\[历史图片，已省略\]|image left out here:|已截断|【截断|\[structured trim:/g;
 const EXACT = /^\[identical to message ([1-9]\d*) text ([1-9]\d*), ([1-9]\d*) chars omitted\]/;
 const EDGE = /^\[(?:leading|trailing) ([1-9]\d*) chars repeated from message ([1-9]\d*) text ([1-9]\d*), omitted\]/;
 const HUNK = /^\[\.\.\. message ([1-9]\d*) text ([1-9]\d*) lines ([1-9]\d*)-([1-9]\d*) unchanged, ([1-9]\d*) lines omitted\]/;
@@ -68,7 +68,7 @@ const ZH_EDGE = /^\[与前文重复的[前末] ([1-9]\d*) 字符已省略，见�
 const ZH_HUNK = /^\[…消息 ([1-9]\d*) 的文本 ([1-9]\d*) 第 ([1-9]\d*)–([1-9]\d*) 行未变，已省略 ([1-9]\d*) 行\]/;
 const IMAGE = /^\[duplicate image omitted\]\[original: (?:message ([1-9]\d*)|this message) content block ([1-9]\d*(?:\/[1-9]\d*)*), same image\]/;
 const ZH_IMAGE = /^\[重复图片，已省略\]\[原件见 (?:消息 ([1-9]\d*) 内容块 |本条消息内容块 )([1-9]\d*(?:\/[1-9]\d*)*) 的图片，同一张图\]/;
-const LOSSY = /^(?:\[history pruned:|\[truncated|\[historical image omitted\]|\[历史图片，已省略\]|\[stale snapshot:|\[structured trim:|image left out here:|已截断|【截断)/;
+const LOSSY = /^(?:\[history pruned:|\[truncated|\[historical image omitted\]|\[历史图片，已省略\]|\[stale snapshot:|\[input pruned:|\[structured trim:|image left out here:|已截断|【截断)/;
 
 // Uses the exact delta writer's ordinal traversal (including its error exclusions). The separate
 // outer JSON walk finds marker *carriers* even in errors, tool args, system or protected metadata.
