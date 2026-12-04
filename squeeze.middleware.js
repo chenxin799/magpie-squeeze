@@ -2,7 +2,7 @@
 import { planImages, isImagePlaceholder, isToolOutputItem, omitDuplicates, replaceHistoryImages } from "./squeeze.images.js";
 import { historyTrim } from "./squeeze.history.js";
 import { ChunkSearch, hasRewriteMarker } from "./squeeze.chunks.js";
-import { preparePrune, planPrune, pruneEnabled, hasProtectedFields, PRUNE_PASS } from "./squeeze.prune.js";
+import { preparePrune, planPrune, pruneEnabled, hasProtectedFields, isPinnedField, PRUNE_PASS } from "./squeeze.prune.js";
 import { signed, visitText } from "./squeeze.text.js";
 
 const TRUNC_SUFFIX = "\n...[truncated]";
@@ -668,6 +668,9 @@ export function onRequest(body, ctx) {
       // A current-turn field that carries a reference (or is a referenced source) is left verbatim, so
       // this turn's truncation/dedupe cannot delete the carrier or the text it points at (R4).
       if (guard && (guard.pinnedRows.has(currentRow) || guard.textSourceRows.has(currentRow))) return;
+      // A current-turn field carrying an unparseable reserved-keyword fragment or lossy marker is left
+      // verbatim too (field-level pin), without blocking trim/dedupe of any sibling field.
+      if (guard && isPinnedField(guard, obj, key)) return;
       const text = obj[key];
       if (toolDedupe && text.length >= opts.dedupeMin) {
         if (!index) index = historyIndex(workRows, proto, opts);

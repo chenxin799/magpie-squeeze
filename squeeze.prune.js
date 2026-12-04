@@ -17,6 +17,13 @@ const stop = () => {
   e.code = PRUNE_PASS;
   throw e;
 };
+// Whether the planner must leave a specific writable field verbatim because the preflight saw a
+// lossy marker or an incidental reserved-keyword fragment in it that names no verifiable locator.
+export function isPinnedField(guard, obj, key) {
+  if (!guard || !guard.pinnedFields) return false;
+  const set = guard.pinnedFields.get(obj);
+  return !!(set && set.has(key));
+}
 // The exact field set the preflight treats as protected. Shared so the middleware can re-scan just
 // the current writable row before it considers any narrower pass.
 export function hasProtectedFields(v) {
@@ -52,6 +59,9 @@ const LOSSY = /^(?:\[history pruned:|\[truncated|\[historical image omitted\]|\[
 // outer JSON walk finds marker *carriers* even in errors, tool args, system or protected metadata.
 function checkReferences(body, rows, proto, spend, budget) {
   const pinnedRows = new Set(), textSourceRows = new Set(), imagePins = new Set();
+  // Fields carrying a lossy marker or an unparseable reserved-keyword fragment are pinned verbatim;
+  // their row is NOT pinned, so sibling fields and other turns still prune.
+  const pinnedFields = new Map();
   const textRows = new Map(), lineCounts = new Map(), images = new Map();
   let nodes = MAX_NODES, hasReference = false;
   // Protection is accumulated, not thrown: the walk always completes, so the reference and budget
@@ -102,7 +112,10 @@ function checkReferences(body, rows, proto, spend, budget) {
     images.set(key, true);
     if (!selfRow) imagePins.add(block);
   }
-  function scan(text, carrier) {
+  // `carrier` is the row whose direct fields are being scanned (>= 0), or -1 for `system`/`tools`/
+  // keys. An incidental or lossy reserved-keyword hit names no verifiable locator, so it pins only the
+  // field it sits in (when that field belongs to a row) and never aborts the whole request.
+  function scan(text, carrier, obj, key) {
     spend(1 + text.length);
     TOKEN.lastIndex = 0;
     let hit;
@@ -110,8 +123,17 @@ function checkReferences(body, rows, proto, spend, budget) {
       const width = Math.min(256, text.length - hit.index);
       spend(8 * width + 1);
       const part = text.slice(hit.index, hit.index + width);
-      pinnedRows.add(carrier);
-      if (LOSSY.test(part)) continue;
+      // Lossy/incidental hits pin only their own carrier field; a parsed locator below pins its source.
+      const pinCarrier = () => {
+        // A lossy marker or incidental fragment needs only its field left verbatim (no verifiable
+        // locator), so pin that exact field and, when unidentifiable, fall back to the whole row.
+        if (obj != null) {
+          let set = pinnedFields.get(obj);
+          if (!set) pinnedFields.set(obj, (set = new Set()));
+          set.add(key);
+        } else if (carrier >= 0) pinnedRows.add(carrier);
+      };
+      if (LOSSY.test(part)) { pinCarrier(); continue; }
       let m, row, ordinal;
       if ((m = IMAGE.exec(part) || ZH_IMAGE.exec(part))) {
         if (m[1]) {
@@ -130,7 +152,14 @@ function checkReferences(body, rows, proto, spend, budget) {
         if ((m = EXACT.exec(part) || ZH_EXACT.exec(part))) kind = "exact";
         else if ((m = EDGE.exec(part) || ZH_EDGE.exec(part))) kind = "edge";
         else if ((m = HUNK.exec(part) || ZH_HUNK.exec(part))) kind = "hunk";
-        else stop();
+        else {
+          // Unparseable/incidental reserved-keyword fragment (e.g. `[9 lines omitted]`, `lines omitted]`,
+          // `...[truncated]`, `已省略`): pin only this field, never fail the whole request.
+          pinCarrier();
+          continue;
+        }
+        // A parsed locator that cannot be validated MUST still fail closed (dangling/out-of-range row,
+        // forward reference, char/line mismatch, missing block, text-block-not-image, image-in-error).
         row = Number(m[kind === "edge" ? 2 : 1]) - 1;
         ordinal = Number(m[kind === "edge" ? 3 : 2]);
         if (row < 0 || row >= rows.length || (carrier >= 0 && row >= carrier)) stop();
@@ -143,6 +172,9 @@ function checkReferences(body, rows, proto, spend, budget) {
         if (kind === "hunk" && (Number(m[4]) - Number(m[3]) + 1 !== Number(m[5]) ||
           Number(m[4]) > sourceLines(row, ordinal, value))) stop();
       }
+      // A parsed locator pins its whole carrier row (the writer must not change the reference itself);
+      // only lossy/incidental hits above use the field-level pin.
+      if (carrier >= 0) pinnedRows.add(carrier);
       TOKEN.lastIndex = hit.index + m[0].length;
       hasReference = true;
     }
@@ -151,32 +183,34 @@ function checkReferences(body, rows, proto, spend, budget) {
   // Decode a structurally valid JSON object string under the same budget before scanning, so a marker
   // is found whether its non-ASCII was written literally or escaped (R5). Invalid JSON stays a
   // plain string and is scanned as-is.
-  function scanMaybeJson(text, carrier) {
-    scan(text, carrier);
+  // `obj`/`key` name the writable field a decoded marker's outer string lives in, so an unparseable
+  // hit inside decoded JSON pins that outer field (not the whole carrier row).
+  function scanMaybeJson(text, carrier, obj, key) {
+    scan(text, carrier, obj, key);
     const head = text.trimStart();
     if (!head || head[0] !== "{" || text.length > 262144) return;
     spend(1 + text.length);
     let parsed;
     try { parsed = JSON.parse(text); } catch { return; }
-    if (record(parsed)) walkDecoded(parsed, carrier);
+    if (record(parsed)) walkDecoded(parsed, carrier, obj, key);
   }
-  function walkDecoded(value, carrier) {
+  function walkDecoded(value, carrier, obj, key) {
     spend(1);
     if (--nodes < 0) stop();
-    if (typeof value === "string") { scanMaybeJson(value, carrier); return; }
+    if (typeof value === "string") { scanMaybeJson(value, carrier, obj, key); return; }
     if (!value || typeof value !== "object") return;
     if (Array.isArray(value)) {
       if (value.length > nodes) stop();
-      for (const v of value) walkDecoded(v, carrier);
+      for (const v of value) walkDecoded(v, carrier, obj, key);
       return;
     }
     if (hasProtectedFields(value)) protectedField = true;
-    for (const key in value) { scan(key, carrier); walkDecoded(value[key], carrier); }
+    for (const k in value) { scan(k, carrier, obj, key); walkDecoded(value[k], carrier, obj, key); }
   }
-  function walk(value, row, depth) {
+  function walk(value, row, depth, obj, key) {
     spend(1);
     if (--nodes < 0 || depth > 48) stop();
-    if (typeof value === "string") { scanMaybeJson(value, row); return; }
+    if (typeof value === "string") { scanMaybeJson(value, row, obj, key); return; }
     if (!value || typeof value !== "object") return;
     if (Array.isArray(value)) {
       if (value.length > nodes) stop();
@@ -187,14 +221,15 @@ function checkReferences(body, rows, proto, spend, budget) {
     // still run to completion. This makes the outcome independent of key order: whether a protected
     // field is seen before or after a reference cannot hide an unsafe reference or a budget overrun.
     if (hasProtectedFields(value)) protectedField = true;
-    for (const key in value) {
+    for (const k in value) {
       // Object keys can themselves contain model-visible text (notably structured response data).
-      scan(key, row);
-      walk(value[key], row, depth + 1);
+      scan(k, row);
+      // Pass the enclosing (obj, key) so a string field pins itself; nested objects start fresh.
+      walk(value[k], row, depth + 1, value, k);
     }
   }
   walk(body, -1, 0);
-  return { pinnedRows, textSourceRows, imagePins, hasReference,
+  return { pinnedRows, textSourceRows, imagePins, pinnedFields, hasReference,
     protected: protectedField, referenceFinalRow, referenceForward };
 }
 
@@ -224,7 +259,7 @@ export function planPruneStrict(rows, proto, guard) {
   for (const f of candidates) {
     guard.spend(1);
     if (remaining <= guard.target) break;
-    if (f.bytes < guard.min || guard.pinnedRows.has(f.row)) continue;
+    if (f.bytes < guard.min || guard.pinnedRows.has(f.row) || isPinnedField(guard, f.obj, f.key)) continue;
     // A trimmed source that lost its JSON evidence is already excluded above; a truncated one that
     // still says is_error:false is safe to replace in place (block count and ordinals are unchanged).
     const name = String(f.name || "").slice(0, 40).replace(/[^a-zA-Z0-9_.-]/g, "");
