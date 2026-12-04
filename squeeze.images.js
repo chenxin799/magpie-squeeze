@@ -331,21 +331,35 @@ function inspectHistory(blocks, proto, row, pinned, budget, depth, pruning) {
   return true;
 }
 
-function historyPolicy(body, items, proto, keep, chars) {
+// Build the history-image policy. With a historyPrune guard, the pruning preflight already decided
+// which rows/objects are protected (a message-row breakpoint protects its prefix; signed blocks pin
+// themselves), so the coarse "any breakpoint anywhere" bailout is skipped for `system`/`tools` and for
+// message rows; those are instead honored row-by-row by the callers below.
+function historyPolicy(body, items, proto, keep, chars, guard) {
   const end = historyEnd(items, proto, keep, chars);
   if (!end) return null;
   const pinned = new Set();
   const inspection = { nodes: MAX_NODES - items.length };
-  if (proto === "anthropic") {
-    if (body.cache_control != null) return null;
-    for (const blocks of [body.system, body.tools]) {
-      if (Array.isArray(blocks) && !inspectHistory(blocks, proto, 0, null, inspection, 0, true)) return null;
+  if (!guard) {
+    if (proto === "anthropic") {
+      if (body.cache_control != null) return null;
+      for (const blocks of [body.system, body.tools]) {
+        if (Array.isArray(blocks) && !inspectHistory(blocks, proto, 0, null, inspection, 0, true)) return null;
+      }
     }
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (proto === "anthropic" && item && item.cache_control != null) return null;
+      if (!inspectHistory(rowContent(item, proto), proto, i + 1, pinned, inspection, 0, true)) return null;
+    }
+    return { end, pinned };
   }
+  if (body.cache_control != null) return null;
   for (let i = 0; i < items.length; i++) {
-    const item = items[i];
-    if (proto === "anthropic" && item && item.cache_control != null) return null;
-    if (!inspectHistory(rowContent(item, proto), proto, i + 1, pinned, inspection, 0, true)) return null;
+    // A row inside the cached prefix is left byte-identical, so its own content never needs pinning.
+    if (i <= guard.protectedThroughRow) continue;
+    if (guard.pinnedRows.has(i) || guard.textSourceRows.has(i)) continue;
+    if (!inspectHistory(rowContent(items[i], proto), proto, i + 1, pinned, inspection, 0, true)) return null;
   }
   return { end, pinned };
 }
@@ -359,13 +373,15 @@ export function replaceHistoryImages(body, protocol, options, guard) {
   const items = itemsOf(body, protocol);
   if (!Array.isArray(items)) return 0;
   const chars = scanChars(options);
-  const policy = historyPolicy(body, items, protocol, keep, chars);
+  const policy = historyPolicy(body, items, protocol, keep, chars, guard);
   if (!policy) return 0;
   const { end, pinned } = policy;
   const budget = { nodes: MAX_NODES, chars };
   let count = 0;
   for (let i = end - 1; i >= 0 && budget.nodes > 0 && budget.chars > 0; i--) {
     budget.nodes--;
+    // A row inside the cached prefix must stay byte-identical.
+    if (guard && i <= guard.protectedThroughRow) continue;
     const parts = historyParts(items[i], protocol);
     if (!parts) continue;
     // Replacing an image with a text block shifts the `text K` ordinals of the same message. If a

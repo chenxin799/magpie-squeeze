@@ -348,9 +348,12 @@ function turnStart(items, proto) {
   return 0;
 }
 
-// 请求是否带显式缓存断点；带则整体跳过，避免改动已缓存前缀。
-function explicitCache(body, rows) {
+// 请求是否带显式缓存断点；带则整体跳过，避免改动已缓存前缀。传入 guard 时（historyPrune 开启）：
+// `system`/`tools` 从不被本步改写，其断点不再阻止消息改写；消息行（含 tool_result 内层）的断点
+// 已由前置检查折算为 guard.protectedThroughRow，由调用方逐行跳过，故此处只看顶层断点。
+function explicitCache(body, rows, guard) {
   if (record(body) && body.cache_control != null) return true;
+  if (guard) return false;
   for (const group of [body && body.system, body && body.tools]) {
     if (Array.isArray(group) && group.some((b) => b && b.cache_control != null)) return true;
   }
@@ -593,14 +596,14 @@ export function historyTrim(body, proto, rawOptions, guard) {
   if (!opts) return undefined;
   const rows = rowsOf(body, proto);
   if (!rows || rows.length === 0) return undefined;
-  if (explicitCache(body, rows)) return undefined;
+  if (explicitCache(body, rows, guard)) return undefined;
   const start = turnStart(rows, proto);
   if (start === 0) return undefined; // 没有已读历史
 
   let changed = false;
   const out = rows.map((item, index) => {
     if (index >= start) return item; // 当前轮不碰
-    if (guard && guard.pinnedRows.has(index)) return item;
+    if (guard && (guard.pinnedRows.has(index) || index <= guard.protectedThroughRow)) return item;
     let next = cutItem(proto, item, opts, NO_KEEP);
     if (opts.foldBlankLines) next = foldItem(proto, next);
     if (next !== item) changed = true;

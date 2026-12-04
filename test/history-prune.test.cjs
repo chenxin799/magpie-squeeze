@@ -28,10 +28,10 @@ const { pathToFileURL } = require("node:url");
 
 const PRUNE = path.resolve(__dirname, "..", "squeeze.prune.js");
 const MW = path.resolve(__dirname, "..", "squeeze.middleware.js");
-let pruneHistory, onRequest;
+let pruneHistory, onRequest, preparePrune;
 
 test.before(async () => {
-  ({ pruneHistory } = await import(pathToFileURL(PRUNE).href));
+  ({ pruneHistory, preparePrune } = await import(pathToFileURL(PRUNE).href));
   ({ onRequest } = await import(pathToFileURL(MW).href));
 });
 
@@ -311,20 +311,36 @@ test("no complete historical turn before the current one -> nothing to prune", (
   assert.equal(pruneHistory(body, "anthropic", ON), 0);
 });
 
-test("signed blocks and explicit cache_control skip the whole request", () => {
-  const signed = anth([BIG, BIG], { 0: false, 1: false });
-  signed.messages[2].content[0].signature = "sig";
-  assert.equal(pruneHistory(signed, "anthropic", ON), 0);
-  assert.equal(signed.messages[2].content[0].content, BIG);
+test("signed blocks pin only their own block; a top-level breakpoint still passes the whole request", () => {
+  // A signature is bound to its own block, not to the whole request (0.5.0 narrowed protection).
+  // Two clean history turns prune; adding an unrelated signed thinking block to the assistant row
+  // does not stop them, and that block itself stays byte-identical.
+  const plain = anth([BIG, BIG, BIG], { 0: false, 1: false, 2: false });
+  assert.equal(pruneHistory(plain, "anthropic", ON), 2, "the two eligible turns prune");
 
-  for (const withCache of [
-    (b) => { b.cache_control = { type: "ephemeral" }; return b; },
-    (b) => { b.messages[0].cache_control = { type: "ephemeral" }; return b; },
-    (b) => { b.messages[2].content[0].cache_control = { type: "ephemeral" }; return b; },
-  ]) {
-    const body = withCache(anth([BIG, BIG], { 0: false, 1: false }));
-    assert.equal(pruneHistory(body, "anthropic", ON), 0);
-  }
+  const signed = anth([BIG, BIG, BIG], { 0: false, 1: false, 2: false });
+  signed.messages[1].content.unshift({ type: "thinking", thinking: "plan", signature: "sig" });
+  assert.equal(pruneHistory(signed, "anthropic", ON), 2, "a signed thinking block elsewhere does not block pruning");
+  assert.deepEqual(signed.messages[1].content[0], { type: "thinking", thinking: "plan", signature: "sig" },
+    "the signed block is kept verbatim");
+
+  // Only a top-level breakpoint (and cached content) still protects the whole request.
+  const top = anth([BIG, BIG, BIG], { 0: false, 1: false, 2: false });
+  top.cache_control = { type: "ephemeral" };
+  assert.equal(pruneHistory(top, "anthropic", ON), 0);
+  assert.equal(top.messages[2].content[0].content, BIG);
+
+  // A breakpoint on a message row protects only the prefix through that row.
+  const through = anth([BIG, BIG, BIG], { 0: false, 1: false, 2: false });
+  through.messages[2].content[0].cache_control = { type: "ephemeral" };
+  assert.equal(pruneHistory(through, "anthropic", ON), 1, "only rows after the breakpoint may prune");
+  assert.equal(through.messages[2].content[0].content, BIG, "protected row kept");
+  assert.match(through.messages[4].content[0].content, MARK, "the next turn prunes");
+
+  const later = anth([BIG, BIG, BIG], { 0: false, 1: false, 2: false });
+  later.messages[0].cache_control = { type: "ephemeral" };
+  assert.equal(pruneHistory(later, "anthropic", ON), 2, "a breakpoint on row 0 protects only row 0");
+  assert.match(later.messages[2].content[0].content, MARK);
 });
 
 test("fields already carrying a plugin marker are never rewritten", () => {
@@ -552,4 +568,226 @@ test("onRequest: coexists with historyTrim (trim runs first, prune sees the trim
   assert.notEqual(JSON.stringify(body), snap, "historyTrim changed the body");
   assert.ok(body.messages[2].content[0].content.endsWith("...[truncated]"), "trim cut the field");
   assert.ok(!body.messages[2].content[0].content.startsWith("[history pruned:"), "no prune on top");
+});
+
+// ---------------------------------------------------------------------------
+// 7. Narrowed protection (0.5.0): a breakpoint or signed block protects exactly what it covers
+// ---------------------------------------------------------------------------
+
+test("a breakpoint on system or tools does not block pruning in messages; both stay untouched", () => {
+  for (const attach of [
+    (b) => { b.system = [{ type: "text", text: "SYS", cache_control: { type: "ephemeral" } }]; },
+    (b) => { b.tools = [{ name: "bash", input_schema: {}, cache_control: { type: "ephemeral" } }]; },
+    (b) => { b.system = "sys"; b.tools = [{ name: "bash", input_schema: {}, cache_control: { type: "ephemeral" } }]; },
+  ]) {
+    const body = anth([BIG, BIG, BIG], { 0: false, 1: false, 2: false });
+    attach(body);
+    const before = { system: JSON.stringify(body.system), tools: JSON.stringify(body.tools) };
+    assert.equal(pruneHistory(body, "anthropic", ON), 2, "message history still prunes");
+    assert.equal(JSON.stringify(body.system), before.system, "system untouched");
+    assert.equal(JSON.stringify(body.tools), before.tools, "tools untouched");
+    assert.match(body.messages[2].content[0].content, MARK);
+  }
+});
+
+test("a breakpoint on message row K keeps rows 0..K byte-identical; rows after K prune", () => {
+  const body = anth([BIG, BIG, BIG, BIG], { 0: false, 1: false, 2: false, 3: false });
+  // Row 4 is the second history result; a breakpoint on it protects rows 0..4.
+  body.messages[4].content[0].cache_control = { type: "ephemeral" };
+  const prefix = JSON.stringify(body.messages.slice(0, 5));
+  const n = pruneHistory(body, "anthropic", ON);
+  assert.equal(JSON.stringify(body.messages.slice(0, 5)), prefix, "cached prefix byte-identical");
+  assert.equal(n, 1, "only row 6 lies after the breakpoint and before the latest protected turn");
+  assert.match(body.messages[6].content[0].content, MARK, "row 6 pruned");
+  assert.equal(body.messages[8].content[0].content, BIG, "the latest complete historical turn is kept");
+});
+
+test("a breakpoint nested in tool_result content also protects its own row", () => {
+  const body = anth([BIG, BIG, BIG], { 0: false, 1: false, 2: false });
+  body.messages[2].content[0].content = [{ type: "text", text: BIG, cache_control: { type: "ephemeral" } }];
+  const prefix = JSON.stringify(body.messages.slice(0, 3));
+  pruneHistory(body, "anthropic", ON);
+  assert.equal(JSON.stringify(body.messages.slice(0, 3)), prefix, "nested breakpoint row kept");
+});
+
+test("cached_content anywhere protects the whole request, like a top-level breakpoint", () => {
+  for (const attach of [
+    (b) => { b.messages[1].content[0].cachedContent = "opaque"; },
+    (b) => { b.messages[1].content[0].cached_content = "opaque"; },
+  ]) {
+    const body = anth([BIG, BIG, BIG], { 0: false, 1: false, 2: false });
+    attach(body);
+    const snap = JSON.stringify(body);
+    assert.equal(pruneHistory(body, "anthropic", ON), 0);
+    assert.equal(JSON.stringify(body), snap);
+  }
+});
+
+test("Anthropic thinking and redacted_thinking blocks stay byte-identical while old tool results prune", () => {
+  for (const block of [
+    { type: "thinking", thinking: "reasoning", signature: "sig-think" },
+    { type: "redacted_thinking", data: "opaque" },
+  ]) {
+    const body = anth([BIG, BIG, BIG], { 0: false, 1: false, 2: false });
+    body.messages[1].content.unshift(block);
+    const before = JSON.stringify(block);
+    assert.equal(pruneHistory(body, "anthropic", ON), 2, `${block.type}: unsigned old results still prune`);
+    assert.equal(JSON.stringify(body.messages[1].content[0]), before, `${block.type}: block byte-identical`);
+    assert.match(body.messages[2].content[0].content, MARK);
+  }
+});
+
+test("an unsigned old tool result still prunes when a sibling block is signed", () => {
+  // Signature on a text block in the *same* user row as a tool_result: only that block is pinned.
+  const body = {
+    messages: [
+      { role: "user", content: "go" },
+      { role: "assistant", content: [{ type: "tool_use", id: "A", name: "bash", input: {} }] },
+      { role: "user", content: [
+        { type: "text", text: "signed note", signature: "sig" },
+        { type: "tool_result", tool_use_id: "A", is_error: false, content: big("A") },
+      ] },
+      { role: "assistant", content: [{ type: "tool_use", id: "B", name: "bash", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "B", is_error: false, content: big("B") }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "cur", name: "bash", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "cur", content: "current" }] },
+    ],
+  };
+  const signed = JSON.stringify(body.messages[2].content[0]);
+  pruneHistory(body, "anthropic", ON);
+  assert.equal(JSON.stringify(body.messages[2].content[0]), signed, "signed block byte-identical");
+  assert.match(body.messages[2].content[1].content, MARK, "its unsigned sibling still prunes");
+});
+
+test("Responses reasoning items stay byte-identical while old tool outputs prune", () => {
+  const input = [
+    { type: "message", role: "user", content: [{ type: "input_text", text: "go" }] },
+    { type: "reasoning", id: "r1", encrypted_content: "ENC-BLOB", summary: [] },
+    { type: "function_call", call_id: "c0", name: "bash", arguments: "{}" },
+    { type: "function_call_output", call_id: "c0", output: JSON.stringify({ exit_code: 0, stdout: big("A") }) },
+    { type: "function_call", call_id: "c1", name: "bash", arguments: "{}" },
+    { type: "function_call_output", call_id: "c1", output: JSON.stringify({ exit_code: 0, stdout: big("B") }) },
+    { type: "function_call", call_id: "cur", name: "bash", arguments: "{}" },
+    { type: "function_call_output", call_id: "cur", output: "current" },
+  ];
+  const body = { input };
+  const reasoning = JSON.stringify(input[1]);
+  const n = pruneHistory(body, "responses", ON);
+  assert.ok(n > 0, "old tool outputs still prune");
+  assert.equal(JSON.stringify(body.input[1]), reasoning, "reasoning item byte-identical");
+  assert.match(body.input[3].output, MARK);
+});
+
+// ---------------------------------------------------------------------------
+// 8. Cache-aligned batch watermark
+// ---------------------------------------------------------------------------
+
+// A deterministic ladder of history turns; each result is ~14 KB, so the byte arithmetic below is
+// stable and independent of JSON quoting.
+function ladder(turns) {
+  const messages = [{ role: "user", content: "go" }];
+  for (let i = 0; i < turns; i++) {
+    messages.push({ role: "assistant", content: [{ type: "tool_use", id: "c" + i, name: "bash", input: {} }] });
+    messages.push({ role: "user", content: [
+      { type: "tool_result", tool_use_id: "c" + i, is_error: false, content: big("T" + i) }] });
+  }
+  messages.push({ role: "assistant", content: [{ type: "tool_use", id: "cur", name: "bash", input: {} }] });
+  messages.push({ role: "user", content: [{ type: "tool_result", tool_use_id: "cur", content: "current result" }] });
+  return { messages };
+}
+
+// The rows currently carrying a prune marker, oldest first.
+function prunedRows(body) {
+  const rows = [];
+  body.messages.forEach((m, i) => {
+    if (Array.isArray(m.content) && typeof m.content[0]?.content === "string"
+      && m.content[0].content.startsWith("[history pruned:")) rows.push(i);
+  });
+  return rows;
+}
+
+test("cache-aligned batches keep the pruned prefix byte-identical across appended turns", () => {
+  const opts = { triggerBytes: 50000, targetBytes: 30000, minFieldBytes: 1200 };
+  // Turn 1: raw history crosses the trigger; the first batch is committed.
+  const first = ladder(6);
+  pruneHistory(first, "anthropic", opts);
+  const settledRows = prunedRows(first);
+  assert.ok(settledRows.length > 0, "the first batch pruned something");
+  const prefixEnd = settledRows[settledRows.length - 1] + 1;
+  const prefix = JSON.stringify(first.messages.slice(0, prefixEnd));
+
+  // Turns 2 and 3: the client resends the raw history plus one new turn each time. While the total
+  // stays under (trigger + saved batch), only the same rows are pruned with the same markers.
+  for (const turns of [7, 8]) {
+    const next = ladder(turns);
+    const n = pruneHistory(next, "anthropic", opts);
+    assert.ok(n >= settledRows.length, `turn with ${turns} turns: the settled batch is still committed`);
+    assert.equal(JSON.stringify(next.messages.slice(0, prefixEnd)), prefix,
+      `turn with ${turns} turns: rows 0..${prefixEnd - 1} are byte-identical to the settled batch`);
+  }
+});
+
+test("a later batch is only committed once the post-batch total crosses the trigger again", () => {
+  const opts = { triggerBytes: 50000, targetBytes: 30000, minFieldBytes: 1200 };
+  const first = ladder(6);
+  pruneHistory(first, "anthropic", opts);
+  const firstRows = prunedRows(first);
+
+  // Step through turns 7..12 and record where each new batch begins.
+  let grown = firstRows;
+  for (let turns = 7; turns <= 12; turns++) {
+    const next = ladder(turns);
+    pruneHistory(next, "anthropic", opts);
+    const rows = prunedRows(next);
+    // Batch commits are monotone: an earlier batch is never retracted.
+    for (const r of grown) assert.ok(rows.includes(r), `turn ${turns}: previously pruned row ${r} stays pruned`);
+    grown = rows;
+  }
+  assert.ok(grown.length > firstRows.length, "more turns eventually commit another batch");
+});
+
+test("cacheAlign:false and a zero target without an explicit batch keep the legacy greedy pass", () => {
+  // With no target and no explicit batch there is no watermark to hold, so the legacy greedy pass
+  // runs and prunes every eligible field.
+  const greedyOpt = { triggerBytes: 50000, targetBytes: 0, minFieldBytes: 1200 };
+  const greedyBody = ladder(8);
+  pruneHistory(greedyBody, "anthropic", greedyOpt);
+  const greedy = prunedRows(greedyBody);
+  assert.equal(greedy.length, 7, "the legacy pass prunes each eligible field in turn order");
+
+  // The same request under the cache-aligned default with a target commits watermark batches and
+  // prunes strictly fewer fields than the greedy pass on this fresh request.
+  const alignedBody = ladder(8);
+  pruneHistory(alignedBody, "anthropic", { triggerBytes: 50000, targetBytes: 30000, minFieldBytes: 1200 });
+  assert.ok(prunedRows(alignedBody).length < greedy.length,
+    "the aligned pass stops after its watermark batches where the greedy pass does not");
+
+  // cacheAlign:false forces the greedy pass even when a target is given: it prunes through to the
+  // target instead of committing fixed batches.
+  const offBody = ladder(8);
+  pruneHistory(offBody, "anthropic", { triggerBytes: 50000, targetBytes: 0, minFieldBytes: 1200, cacheAlign: false });
+  assert.deepEqual(prunedRows(offBody), greedy, "cacheAlign:false reproduces the legacy greedy pass");
+});
+
+test("batchBytes resolution follows the option contract", () => {
+  const resolve = (o) => preparePrune({ messages: [{ role: "user", content: "go" }] }, "anthropic", o).batchBytes;
+  assert.equal(resolve(true), 100000, "bare true: default trigger-minus-target watermark");
+  assert.equal(resolve({}), 100000, "empty object: same default");
+  assert.equal(resolve({ targetBytes: 0 }), 0, "zero target, no explicit batch: legacy greedy");
+  assert.equal(resolve({ targetBytes: 30000, triggerBytes: 50000 }), 20000, "batch derives from trigger - target");
+  assert.equal(resolve({ targetBytes: 30000, triggerBytes: 50000, cacheAlign: false }), 0, "cacheAlign:false disables batches");
+  assert.equal(resolve({ batchBytes: 14000 }), 14000, "explicit batchBytes honored with the default target");
+  assert.equal(resolve({ targetBytes: 0, batchBytes: 14000 }), 14000, "explicit batchBytes honored even at target 0");
+});
+
+test("cache alignment is idempotent and never grows the request", () => {
+  const opts = { triggerBytes: 50000, targetBytes: 30000, minFieldBytes: 1200 };
+  const body = ladder(9);
+  const before = wire(body);
+  pruneHistory(body, "anthropic", opts);
+  const after = wire(body);
+  assert.ok(after < before, "the request shrinks");
+  const snap = JSON.stringify(body);
+  assert.equal(pruneHistory(body, "anthropic", opts), 0, "a second pass changes nothing");
+  assert.equal(JSON.stringify(body), snap);
 });

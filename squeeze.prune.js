@@ -24,6 +24,14 @@ export function isPinnedField(guard, obj, key) {
   const set = guard.pinnedFields.get(obj);
   return !!(set && set.has(key));
 }
+// Whether a row lies inside the contiguous cached prefix a message-row breakpoint protects.
+export function isProtectedRow(guard, row) {
+  return !!guard && row <= guard.protectedThroughRow;
+}
+// Whether a writable value is owned by an object that carries a signed/thinking/reasoning field.
+export function isProtectedObj(guard, obj) {
+  return !!(guard && guard.protectedObjs && guard.protectedObjs.has(obj));
+}
 // The exact field set the preflight treats as protected. Shared so the middleware can re-scan just
 // the current writable row before it considers any narrower pass.
 export function hasProtectedFields(v) {
@@ -33,6 +41,13 @@ export function hasProtectedFields(v) {
     v.thoughtSignature != null || v.thought_signature != null || v.cache_control != null ||
     v.cachedContent != null || v.cached_content != null);
 }
+// Signed/thinking/reasoning metadata binds its whole block, so the block itself (not the request) is
+// protected. A cache breakpoint instead protects a prefix, and cached content protects the request.
+const signedFields = v => v.thought === true || v.type === "thinking" || v.type === "redacted_thinking" ||
+  v.type === "reasoning" || v.encrypted_content != null || v.signature != null ||
+  v.thoughtSignature != null || v.thought_signature != null;
+const cacheFields = v => v.cache_control != null;
+const cachedContentFields = v => v.cachedContent != null || v.cached_content != null;
 const record = x => x !== null && typeof x === "object" && !Array.isArray(x);
 const integer = (n, d, lo, hi) => Number.isSafeInteger(n) && n >= lo && n <= hi ? n : d;
 export function pruneEnabled(raw, proto) {
@@ -62,13 +77,19 @@ function checkReferences(body, rows, proto, spend, budget) {
   // Fields carrying a lossy marker or an unparseable reserved-keyword fragment are pinned verbatim;
   // their row is NOT pinned, so sibling fields and other turns still prune.
   const pinnedFields = new Map();
+  // Objects carrying a signed/thinking/reasoning field. Their siblings stay eligible; the planner
+  // only refuses to replace a value owned by one of these (e.g. a signed text part in a tool_result).
+  const protectedObjs = new Set();
   const textRows = new Map(), lineCounts = new Map(), images = new Map();
   let nodes = MAX_NODES, hasReference = false;
-  // Protection is accumulated, not thrown: the walk always completes, so the reference and budget
-  // checks below run no matter where a protected field sits in key order. A reference that lands on
-  // the current (last) row, or forward onto any later row, is recorded separately so the narrow
-  // image-only path can conservatively skip it (it sees neither pinnedRows nor textSourceRows).
-  let protectedField = false;
+  // Narrowed protection (0.5.0). Whole-request protection is reserved for a top-level cache
+  // breakpoint or cached content: anything narrower must not disable trimming of the whole request.
+  // A breakpoint on a message row protects the contiguous cached prefix up to that row; a breakpoint
+  // on `system`/`tools` protects nothing (those are never rewritten). Signed fields pin only their
+  // carrier object. Protection is accumulated, not thrown, so the reference and budget checks below
+  // still complete regardless of where a protected field sits in key order.
+  let wholeProtected = false;
+  let protectedThroughRow = -1;
   const finalRow = rows.length - 1;
   let referenceFinalRow = false, referenceForward = false;
   function source(row, ordinal) {
@@ -179,6 +200,16 @@ function checkReferences(body, rows, proto, spend, budget) {
       hasReference = true;
     }
   }
+  // Classify one object the walk reached. Whole-request protection comes only from cached content or
+  // a top-level breakpoint; a message-row breakpoint extends the protected prefix to that row; signed
+  // metadata pins its own object. `system`/`tools` breakpoints protect nothing, because neither is
+  // ever rewritten here (injectCacheControl checks `hasCacheControl` itself).
+  function classify(value, row, isBody) {
+    if (!record(value)) return;
+    if (cachedContentFields(value) || (isBody && cacheFields(value))) wholeProtected = true;
+    if (cacheFields(value) && row >= 0 && row > protectedThroughRow) protectedThroughRow = row;
+    if (signedFields(value)) protectedObjs.add(value);
+  }
   // Tool arguments are often JSON *strings*; a reference inside them is escaped (e.g. `\uXXXX`).
   // Decode a structurally valid JSON object string under the same budget before scanning, so a marker
   // is found whether its non-ASCII was written literally or escaped (R5). Invalid JSON stays a
@@ -204,10 +235,10 @@ function checkReferences(body, rows, proto, spend, budget) {
       for (const v of value) walkDecoded(v, carrier, obj, key);
       return;
     }
-    if (hasProtectedFields(value)) protectedField = true;
+    classify(value, carrier, false);
     for (const k in value) { scan(k, carrier, obj, key); walkDecoded(value[k], carrier, obj, key); }
   }
-  function walk(value, row, depth, obj, key) {
+  function walk(value, row, depth, obj, key, isBody) {
     spend(1);
     if (--nodes < 0 || depth > 48) stop();
     if (typeof value === "string") { scanMaybeJson(value, row, obj, key); return; }
@@ -217,20 +248,20 @@ function checkReferences(body, rows, proto, spend, budget) {
       for (let i = 0; i < value.length; i++) walk(value[i], value === rows ? i : row, depth + 1);
       return;
     }
-    // A protected field is recorded and the walk CONTINUES, so the reference and budget checks below
-    // still run to completion. This makes the outcome independent of key order: whether a protected
-    // field is seen before or after a reference cannot hide an unsafe reference or a budget overrun.
-    if (hasProtectedFields(value)) protectedField = true;
+    // Protection is recorded and the walk CONTINUES, so the reference and budget checks below still
+    // run to completion. This makes the outcome independent of key order: whether a protected field
+    // is seen before or after a reference cannot hide an unsafe reference or a budget overrun.
+    classify(value, row, isBody === true);
     for (const k in value) {
       // Object keys can themselves contain model-visible text (notably structured response data).
       scan(k, row);
       // Pass the enclosing (obj, key) so a string field pins itself; nested objects start fresh.
-      walk(value[k], row, depth + 1, value, k);
+      walk(value[k], row, depth + 1, value, k, false);
     }
   }
-  walk(body, -1, 0);
-  return { pinnedRows, textSourceRows, imagePins, pinnedFields, hasReference,
-    protected: protectedField, referenceFinalRow, referenceForward };
+  walk(body, -1, 0, null, null, true);
+  return { pinnedRows, textSourceRows, imagePins, pinnedFields, protectedObjs, hasReference,
+    protected: wholeProtected, protectedThroughRow, referenceFinalRow, referenceForward };
 }
 
 export function preparePrune(body, proto, raw) {
@@ -240,9 +271,34 @@ export function preparePrune(body, proto, raw) {
   const budget = { left: integer(raw.scanMax, 8 * 1024 * 1024, 0, MAX_BYTES) };
   const spend = n => { if ((budget.left -= n) < 0) stop(); };
   const trigger = integer(raw.triggerBytes, 200000, 1024, MAX_BYTES);
-  return { ...checkReferences(body, rows, proto, spend, budget), rows, spend, budget, trigger,
-    target: Math.min(trigger, integer(raw.targetBytes, 100000, 0, MAX_BYTES)),
-    min: integer(raw.minFieldBytes, 4096, 256, 1024 * 1024) };
+  const target = Math.min(trigger, integer(raw.targetBytes, 100000, 0, MAX_BYTES));
+  // Cache-aligned pruning prunes in fixed watermark batches so the pruned prefix stays byte-identical
+  // while turns are appended. The batch defaults to the trigger-minus-target watermark (the amount a
+  // single legacy pass would have removed). Without a target and without an explicit batch there is
+  // no watermark to hold, so the legacy greedy pass is kept.
+  const cacheAlign = record(raw) && raw.cacheAlign === false ? false : true;
+  const wantBatch = record(raw) && Number.isSafeInteger(raw.batchBytes) && raw.batchBytes > 0;
+  const batchBytes = cacheAlign && (wantBatch || target > 0)
+    ? integer(raw.batchBytes, Math.max(1, trigger - target), 1, MAX_BYTES) : 0;
+  return { ...checkReferences(body, rows, proto, spend, budget), rows, spend, budget, trigger, target,
+    batchBytes, min: integer(raw.minFieldBytes, 4096, 256, 1024 * 1024) };
+}
+
+// Marker for one prunable field. Printable ASCII with at most two JSON escapes, and shorter than the
+// original wire bytes (checked by the caller), so it never lengthens the request.
+function markerFor(f, guard) {
+  const name = String(f.name || "").slice(0, 40).replace(/[^a-zA-Z0-9_.-]/g, "");
+  const marker = "[history pruned: " + f.obj[f.key].length + " chars" +
+    (name ? ' from tool "' + name + '"' : "") + "; success: " + f.signal + "]";
+  guard.spend(1 + marker.length);
+  return f.bytes <= marker.length + 2 ? null : marker;
+}
+
+// Whether one candidate may be rewritten: big enough, not pinned by a live reference or a lossy
+// marker, outside the cached prefix a message-row breakpoint protects, and not owned by a signed block.
+function eligible(f, guard) {
+  return f.bytes >= guard.min && !guard.pinnedRows.has(f.row) && !isPinnedField(guard, f.obj, f.key)
+    && !isProtectedRow(guard, f.row) && !isProtectedObj(guard, f.obj);
 }
 
 // Same as planPrune, but a budget failure throws to the caller instead of being swallowed, so the
@@ -256,18 +312,41 @@ export function planPruneStrict(rows, proto, guard) {
   const plan = [];
   let remaining = totalBytes;
   if (remaining < guard.trigger) return plan;
+  if (guard.batchBytes > 0) {
+    // Cache-aligned: commit one fixed-size watermark batch at a time, oldest eligible candidates
+    // first. A batch is committed only while the request is still over the trigger, and the batch
+    // itself is defined by accumulated saved bytes (not by where the total lands), so the same
+    // leading candidates form the same batch — and the same markers — on every later turn until the
+    // post-batch total crosses the trigger again.
+    let i = 0;
+    while (remaining >= guard.trigger && i < candidates.length) {
+      const batch = [];
+      let saved = 0;
+      while (i < candidates.length && saved < guard.batchBytes) {
+        guard.spend(1);
+        const f = candidates[i++];
+        if (!eligible(f, guard)) continue;
+        const marker = markerFor(f, guard);
+        if (marker === null) continue;
+        batch.push({ obj: f.obj, key: f.key, marker });
+        saved += f.bytes - marker.length;
+      }
+      // No eligible candidate left: the watermark can no longer be held.
+      if (!batch.length) break;
+      for (const entry of batch) plan.push(entry);
+      remaining -= saved;
+    }
+    return plan;
+  }
   for (const f of candidates) {
     guard.spend(1);
     if (remaining <= guard.target) break;
-    if (f.bytes < guard.min || guard.pinnedRows.has(f.row) || isPinnedField(guard, f.obj, f.key)) continue;
+    if (!eligible(f, guard)) continue;
     // A trimmed source that lost its JSON evidence is already excluded above; a truncated one that
     // still says is_error:false is safe to replace in place (block count and ordinals are unchanged).
-    const name = String(f.name || "").slice(0, 40).replace(/[^a-zA-Z0-9_.-]/g, "");
-    const marker = "[history pruned: " + f.obj[f.key].length + " chars" +
-      (name ? ' from tool "' + name + '"' : "") + "; success: " + f.signal + "]";
+    const marker = markerFor(f, guard);
+    if (marker === null) continue;
     // Marker is printable ASCII with at most two JSON escapes. Original wire bytes >= raw bytes.
-    guard.spend(1 + marker.length);
-    if (f.bytes <= marker.length + 2) continue;
     plan.push({ obj: f.obj, key: f.key, marker });
     remaining -= f.bytes - marker.length;
   }
