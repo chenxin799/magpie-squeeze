@@ -231,7 +231,10 @@ export function collectResults(rows, proto, spend) {
         if (item.role === "assistant") startModel(i);
         else if (["user", "system", "developer"].includes(item.role)) closeWindow();
         else unsupported();
-      } else unsupported(); // built-in tools, reasoning items, or item_reference: boundaries unknown
+      } else if (item.type === "reasoning") {
+        // Reasoning items carry encrypted/signed state but no tool payload. They neither open nor
+        // close a tool window, so pairing around them is unchanged, and they are never rewritten.
+      } else unsupported(); // built-in tools or item_reference: boundaries unknown
     } else if (proto === "chat") {
       if (item.role === "assistant") {
         startModel(i);
@@ -269,6 +272,8 @@ export function collectResults(rows, proto, spend) {
             const valid = rowSafe && flagsSafe(b, anthKeys, spend) && succeeded;
             const r = addResult("tool_use", b.tool_use_id, undefined, valid, succeeded ? "is_error false" : null);
             content(r, b, "content");
+          } else if (b.type === "thinking" || b.type === "redacted_thinking") {
+            // Thinking blocks are preserved verbatim; never rewritten.
           } else if (b.type !== "text" && b.type !== "image") unsupported();
         }
       } else if (typeof item.content !== "string") unsupported();

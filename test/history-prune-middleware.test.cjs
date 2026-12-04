@@ -97,10 +97,14 @@ test("a reference inside a preserved error still pins its source", () => {
   assert.equal(work.messages[2].content[0].content, "P".repeat(1200), "pinned source kept verbatim");
 });
 
-test("a signed thinking block makes the whole request pass through", () => {
+test("a signed thinking block stays byte-identical; clean history turns still prune", () => {
+  // 0.5.0 narrowed protection: signed metadata pins its own block, not the whole request.
   const body = anthropic([big("A"), big("B"), big("C")]);
-  body.messages[1].content.unshift({ type: "thinking", thinking: "plan", signature: "sig" });
-  assert.equal(marks(run(body, "anthropic", ON()).work), 0);
+  const thinking = { type: "thinking", thinking: "plan", signature: "sig" };
+  body.messages[1].content.unshift(thinking);
+  const { work } = run(body, "anthropic", ON());
+  assert.deepEqual(work.messages[1].content[0], thinking, "the signed block kept verbatim");
+  assert.ok(marks(work) > 0, "clean history turns still prune");
 });
 
 test("the check budget bounds the whole request, including non-tool user text", () => {
@@ -136,4 +140,108 @@ test("historyTrim + prune keeps a live reference's source visible in the actual 
   const trimOnly = run(anthropic([big("A"), big("B"), big("C")]), "anthropic",
     { historyTrim: { maxToolLength: 256 } }).work;
   assert.ok(trimOnly.messages[2].content[0].content.endsWith("...[truncated]"));
+});
+
+// ---------------------------------------------------------------------------
+// Narrowed protection (0.5.0): a breakpoint or signed block protects exactly what it covers.
+// ---------------------------------------------------------------------------
+
+test("system/tools breakpoints leave messages prunable and both sections untouched", () => {
+  for (const attach of [
+    (b) => { b.system = [{ type: "text", text: "SYS", cache_control: { type: "ephemeral" } }]; },
+    (b) => { b.tools = [{ name: "bash", input_schema: {}, cache_control: { type: "ephemeral" } }]; },
+  ]) {
+    const body = anthropic([big("A"), big("B"), big("C")]);
+    attach(body);
+    const sys = JSON.stringify(body.system), tools = JSON.stringify(body.tools);
+    const { work } = run(body, "anthropic", ON());
+    assert.ok(marks(work) > 0, "message history still prunes");
+    assert.equal(JSON.stringify(work.system), sys, "system untouched");
+    assert.equal(JSON.stringify(work.tools), tools, "tools untouched");
+  }
+});
+
+test("a top-level breakpoint still passes the whole request through unchanged", () => {
+  const body = anthropic([big("A"), big("B"), big("C")]);
+  body.cache_control = { type: "ephemeral" };
+  const before = wire(body);
+  const { work } = run(body, "anthropic", ON());
+  assert.equal(wire(work), before, "byte-identical");
+  assert.equal(marks(work), 0, "nothing pruned");
+});
+
+test("a message-row breakpoint keeps its prefix byte-identical while later rows prune", () => {
+  const body = anthropic([big("A"), big("B"), big("C")]);
+  // anthropic() lays results at rows 2 (A), 4 (B), 6 (C); row 8 is the current turn. A breakpoint on
+  // A's result (row 2) protects rows 0..2; B and C are eligible (C is the latest complete turn and is
+  // kept regardless, so B at row 4 prunes).
+  body.messages[2].content[0].cache_control = { type: "ephemeral" };
+  const prefix = wire(body.messages.slice(0, 3));
+  const { work } = run(body, "anthropic", ON());
+  assert.equal(wire(work.messages.slice(0, 3)), prefix, "rows 0..2 byte-identical");
+  assert.match(work.messages[4].content[0].content, /^\[history pruned: /, "row 4 prunes");
+});
+
+test("a breakpoint on a message row protects its whole prefix, not just that row", () => {
+  const body = anthropic([big("A"), big("B"), big("C")]);
+  // A breakpoint on B's result (row 4) protects rows 0..4, including A at row 2.
+  body.messages[4].content[0].cache_control = { type: "ephemeral" };
+  const prefix = wire(body.messages.slice(0, 5));
+  const { work } = run(body, "anthropic", ON());
+  assert.equal(wire(work.messages.slice(0, 5)), prefix, "rows 0..4 byte-identical (A and B kept)");
+  assert.equal(work.messages[2].content[0].content.startsWith("[history pruned:"), false, "A kept");
+});
+
+test("Responses reasoning items stay byte-identical while unsigned old outputs prune", () => {
+  const input = [
+    { type: "message", role: "user", content: [{ type: "input_text", text: "go" }] },
+    { type: "reasoning", id: "r1", encrypted_content: "ENC-BLOB", summary: [] },
+    { type: "function_call", call_id: "c0", name: "bash", arguments: "{}" },
+    { type: "function_call_output", call_id: "c0", output: JSON.stringify({ exit_code: 0, stdout: big("A") }) },
+    { type: "function_call", call_id: "c1", name: "bash", arguments: "{}" },
+    { type: "function_call_output", call_id: "c1", output: JSON.stringify({ exit_code: 0, stdout: big("B") }) },
+    { type: "function_call", call_id: "cur", name: "bash", arguments: "{}" },
+    { type: "function_call_output", call_id: "cur", output: "current" },
+  ];
+  const reasoning = JSON.stringify(input[1]);
+  const { work } = run({ input }, "responses", ON());
+  assert.ok(marks(work) > 0, "old tool outputs prune");
+  assert.equal(JSON.stringify(work.input[1]), reasoning, "reasoning item byte-identical");
+});
+
+// ---------------------------------------------------------------------------
+// Cache-aligned batch watermark, through the real entry point.
+// ---------------------------------------------------------------------------
+
+function ladder(turns) {
+  const messages = [{ role: "user", content: "go" }];
+  for (let i = 0; i < turns; i++) {
+    messages.push({ role: "assistant", content: [{ type: "tool_use", id: "c" + i, name: "bash", input: {} }] });
+    messages.push({ role: "user", content: [
+      { type: "tool_result", tool_use_id: "c" + i, is_error: false, content: big("T" + i) }] });
+  }
+  messages.push({ role: "assistant", content: [{ type: "tool_use", id: "cur", name: "bash", input: {} }] });
+  messages.push({ role: "user", content: [{ type: "tool_result", tool_use_id: "cur", content: "current result" }] });
+  return { messages };
+}
+const prunedRows = (body) => body.messages
+  .map((m, i) => (Array.isArray(m.content) && typeof m.content[0]?.content === "string"
+    && m.content[0].content.startsWith("[history pruned:")) ? i : null)
+  .filter((x) => x !== null);
+
+test("cache-aligned batches hold the pruned prefix byte-identical across appended turns", () => {
+  const options = { historyPrune: { triggerBytes: 12000, targetBytes: 6000, minFieldBytes: 256 },
+    cacheControl: "off", toolDedupe: false };
+  const first = ladder(6);
+  onRequest(first, { protocol: "anthropic", options });
+  const rows = prunedRows(first);
+  assert.ok(rows.length > 0, "the first batch committed");
+  const prefixEnd = rows[rows.length - 1] + 1;
+  const prefix = JSON.stringify(first.messages.slice(0, prefixEnd));
+  for (const turns of [7, 8]) {
+    const next = ladder(turns);
+    onRequest(next, { protocol: "anthropic", options });
+    assert.equal(JSON.stringify(next.messages.slice(0, prefixEnd)), prefix,
+      `turn with ${turns} turns: the settled batch stays byte-identical`);
+  }
 });

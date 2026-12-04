@@ -2,7 +2,7 @@
 import { planImages, isImagePlaceholder, isToolOutputItem, omitDuplicates, replaceHistoryImages } from "./squeeze.images.js";
 import { historyTrim } from "./squeeze.history.js";
 import { ChunkSearch, hasRewriteMarker } from "./squeeze.chunks.js";
-import { preparePrune, planPrune, pruneEnabled, hasProtectedFields, isPinnedField, PRUNE_PASS } from "./squeeze.prune.js";
+import { preparePrune, planPrune, pruneEnabled, hasProtectedFields, isPinnedField, isProtectedObj, PRUNE_PASS } from "./squeeze.prune.js";
 import { signed, visitText } from "./squeeze.text.js";
 
 const TRUNC_SUFFIX = "\n...[truncated]";
@@ -568,6 +568,14 @@ function rowBlocked(row, proto, steps) {
   return visit(row, 0);
 }
 
+// A request is only passed through untouched when the preflight could not certify it. Narrower
+// protection (a message-row breakpoint, a signed block) is handled by leaving exactly the affected
+// rows/fields verbatim, so the rest of the history may still prune. Only a top-level breakpoint or
+// cached content keeps the whole request as sent.
+function wholeProtected(guard) {
+  return !!(guard && guard.protected);
+}
+
 // The only pass allowed after a KNOWN protection stop: standalone dedupe of duplicate images in the
 // current writable message. It never touches history, tool text, truncation or cache boundaries, and
 // it bails out when the current row itself is protected or carries a marker (fail-closed).
@@ -583,6 +591,8 @@ function imageOnlyPass(body, proto, o, guard) {
   if (guard && (guard.referenceFinalRow || guard.referenceForward)) return 0;
   const rows = proto === "responses" ? body.input : proto === "gemini" ? body.contents : body.messages;
   if (!Array.isArray(rows) || !rows.length) return 0;
+  // The current row is inside the cached prefix if a breakpoint sits on it or on a later row.
+  if (guard && rows.length - 1 <= guard.protectedThroughRow) return 0;
   if (rowBlocked(rows[rows.length - 1], proto, { left: MAX_HISTORY_FIELDS })) return 0;
   return omitDuplicates(planImages(body, proto, o));
 }
@@ -629,9 +639,9 @@ export function onRequest(body, ctx) {
       // budget still throws PRUNE_PASS and passes the whole request through unchanged.
       guard = preparePrune(body, proto, pruneValue);
     }
-    // A request the preflight marks protected never runs historyTrim or prune planning (both would
-    // act on the protected history). Only a strictly narrower, independently-guarded pass may resume.
-    if (guard && guard.protected) {
+    // Only a top-level breakpoint or cached content keeps the whole request as sent. Any other
+    // protection handled by the preflight is narrower and leaves just the affected rows/fields verbatim.
+    if (wholeProtected(guard)) {
       const imgDedupe = imageOnlyPass(body, proto, o, guard);
       if (o.debug) console.log("squeeze: " + proto + " protected=historyPrune image-only dedupe=" + imgDedupe);
       return body;
@@ -671,6 +681,9 @@ export function onRequest(body, ctx) {
       // A current-turn field carrying an unparseable reserved-keyword fragment or lossy marker is left
       // verbatim too (field-level pin), without blocking trim/dedupe of any sibling field.
       if (guard && isPinnedField(guard, obj, key)) return;
+      // The current row is inside the cached prefix a message-row breakpoint protects, or the field is
+      // owned by a signed/thinking block: leave it byte-identical like the pruned history would be.
+      if (guard && (currentRow <= guard.protectedThroughRow || isProtectedObj(guard, obj))) return;
       const text = obj[key];
       if (toolDedupe && text.length >= opts.dedupeMin) {
         if (!index) index = historyIndex(workRows, proto, opts);
@@ -698,7 +711,9 @@ export function onRequest(body, ctx) {
         }
       }
     });
-    if (o.imageDedupe !== false) {
+    // The current row is inside the cached prefix when a breakpoint sits on it or on a later row;
+    // then this turn's duplicate-image omission is skipped so the prefix stays byte-identical.
+    if (o.imageDedupe !== false && !(guard && currentRow <= guard.protectedThroughRow)) {
       imgDeduped = omitDuplicates(planImages(request, proto, o));
     }
     // Adding a breakpoint after changing history would mark a different prefix for caching. Both

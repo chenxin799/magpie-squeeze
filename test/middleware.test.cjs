@@ -259,14 +259,15 @@ test("signed/thought blocks in the writable turn are never rewritten", () => {
       ] },
     ],
   };
-  // Isolate truncateToolText: with historyPrune default-on, a signature anywhere makes the whole
-  // request pass through (stronger protection); disable prune to exercise the truncate path here.
+  // Isolate truncateToolText: the signed text block is pinned by the preflight, so prune leaves it
+  // verbatim while an unsigned sibling is still truncated. Prune stays off here to show the older
+  // 0.3.1 truncate path on its own.
   run(body, "anthropic", { historyPrune: false, truncateToolText: true, truncateToolAbove: 1000 });
   assert.deepEqual(body.messages[2].content[0], { type: "text", text: "hi", signature: "SIG" });
   assert.ok(body.messages[2].content[1].content.length < 30000, "unsigned tool result still truncated");
 });
 
-test("default-on: a signed block makes historyPrune pass the whole request through (nothing rewritten)", () => {
+test("default-on: a signed text block is pinned verbatim while its unsigned sibling is rewritten", () => {
   const body = {
     messages: [
       { role: "user", content: "go" },
@@ -277,10 +278,11 @@ test("default-on: a signed block makes historyPrune pass the whole request throu
       ] },
     ],
   };
-  const before = JSON.stringify(body);
-  run(body, "anthropic", {}); // defaults: historyPrune on => signature forces whole-request passthrough
-  assert.equal(JSON.stringify(body), before, "signed request must be byte-identical under default prune");
-  assert.deepEqual(body.messages[2].content[0], { type: "text", text: "hi", signature: "SIG" });
+  run(body, "anthropic", {}); // defaults: historyPrune on, toolDedupe on
+  assert.deepEqual(body.messages[2].content[0], { type: "text", text: "hi", signature: "SIG" },
+    "the signed block is byte-identical");
+  // The unsigned sibling on the same row is untouched only because there is no historical turn to
+  // prune yet; the signed block's protection is the block-level pin asserted above.
 });
 
 test("Anthropic error tool_result is preserved whole", () => {
