@@ -1,6 +1,7 @@
 // 同步 moejs 热路径。只写最后一条 user/tool 的内容，可选缓存断点另行处理。
 import { planImages, isImagePlaceholder, isToolOutputItem, omitDuplicates, replaceHistoryImages } from "./squeeze.images.js";
 import { historyTrim } from "./squeeze.history.js";
+import { distillToolOutput, structuredTrimHistory } from "./squeeze.structured.js";
 import { ChunkSearch, hasRewriteMarker } from "./squeeze.chunks.js";
 import { preparePrune, planPrune, pruneEnabled, hasProtectedFields, isPinnedField, PRUNE_PASS } from "./squeeze.prune.js";
 import { signed, visitText } from "./squeeze.text.js";
@@ -491,6 +492,55 @@ function smartTrim(text, opts) {
   return plain();
 }
 
+// Tool name of the call that produced the current row, for tool-aware distillation. Looks back at
+// the nearest preceding call row and pairs it by id (the same identity the providers use). Returns
+// undefined when the row cannot be paired, in which case distillation falls back to content shape.
+function currentToolName(rows, proto, row) {
+  const item = rows[row];
+  if (!item) return undefined;
+  let id;
+  if (proto === "responses") {
+    if (!isToolOutputItem(item, proto)) return undefined;
+    id = item.call_id;
+  } else if (proto === "chat") {
+    if (item.role !== "tool" && item.role !== "function") return undefined;
+    id = item.tool_call_id;
+  } else if (proto === "anthropic") {
+    if (!Array.isArray(item.content)) return undefined;
+    const block = item.content.find((b) => b && b.type === "tool_result");
+    if (!block) return undefined;
+    id = block.tool_use_id;
+  } else if (proto === "gemini") {
+    if (!Array.isArray(item.parts)) return undefined;
+    for (const p of item.parts) {
+      const fr = p && (p.functionResponse || p.function_response);
+      if (fr) { id = fr.id; break; }
+    }
+  } else return undefined;
+  for (let i = row - 1; i >= 0 && row - i <= 8; i--) {
+    const rowItem = rows[i];
+    if (!rowItem || typeof rowItem !== "object") continue;
+    if (proto === "responses" && (rowItem.type === "function_call" || rowItem.type === "custom_tool_call")) {
+      if (rowItem.call_id === id) return rowItem.name;
+    } else if (proto === "chat" && Object.prototype.hasOwnProperty.call(rowItem, "tool_calls")
+      && Array.isArray(rowItem.tool_calls)) {
+      for (const c of rowItem.tool_calls) {
+        if (c && c.id === id && c.function) return c.function.name;
+      }
+    } else if (proto === "anthropic" && Array.isArray(rowItem.content)) {
+      for (const b of rowItem.content) {
+        if (b && b.type === "tool_use" && b.id === id) return b.name;
+      }
+    } else if (proto === "gemini" && Array.isArray(rowItem.parts)) {
+      for (const p of rowItem.parts) {
+        const fc = p && (p.functionCall || p.function_call);
+        if (fc && fc.id === id) return fc.name;
+      }
+    }
+  }
+  return undefined;
+}
+
 function hasCacheControl(body) {
   if (body.cache_control != null) return true;
   for (const blocks of [body.system, body.tools]) {
@@ -612,7 +662,10 @@ export function onRequest(body, ctx) {
       scanMax: integer(o.scanMax, 8388608, 0, 16777216),
       truncateToolAbove: integer(o.truncateToolAbove, 24000, 1, 16777216),
       head: integer(o.head, 9000, 0, 16777216), tail: integer(o.tail, 3000, 0, 16777216),
-      trim: o.trim === "smart" || o.smartTrim === true
+      trim: o.trim === "smart" || o.smartTrim === true,
+      // `trim: "structured"` selects tool-aware distillation for this turn's tool text; it only ever
+      // replaces smartTrim/head-tail when the distillation itself is strictly shorter on the wire.
+      structuredTrim: o.trim === "structured" || o.structuredTrim === true
     };
     // C is a single transaction: prepare (references + budget) → plan prune → commit. If enablement
     // succeeds but any later stage exhausts the shared budget or cannot verify, the whole request is
@@ -638,7 +691,20 @@ export function onRequest(body, ctx) {
     }
     // Protect every field/row a live in-request reference still needs so neither trim nor prune changes
     // what the reference points at. Trim rewrites a copy-on-write body; prune works on its rows.
-    let trimmed, request = body, pruned = [];
+    let trimmed, request = body, pruned = [], structured = false;
+    // Tool-aware structured distillation runs on genuinely old history only (strictly before the
+    // latest complete turn), never on the current turn or the guarded reference rows. It is a
+    // separate opt-in: with `structuredTrim` absent the request path is exactly the 0.4.3 one.
+    if (o.structuredTrim === true) {
+      const distilled = structuredTrimHistory(request, proto, o, guard);
+      if (distilled) {
+        request = distilled;
+        if (proto === "responses") body.input = distilled.input;
+        else if (proto === "gemini") body.contents = distilled.contents;
+        else body.messages = distilled.messages;
+        structured = true;
+      }
+    }
     if (pruneOn) {
       trimmed = historyTrim(body, proto, o.historyTrim, guard);
       request = trimmed || body;
@@ -685,6 +751,15 @@ export function onRequest(body, ctx) {
         }
       }
       if (truncate && text.length > opts.truncateToolAbove) {
+        // trim:"structured" 先做工具感知蒸馏；只有它确实让线上更短时才采用，否则照旧回退
+        // smartTrim / 普通 head-tail（结构化 JSON 不进入有损 smartTrim）。
+        if (opts.structuredTrim) {
+          // The turn's truncation threshold is also the distillation floor: only text the caller
+          // already wanted cut is considered, so `truncateToolAbove` keeps its meaning.
+          const di = distillToolOutput(text, currentToolName(workRows, proto, currentRow),
+            { ...opts, minBytes: 0 });
+          if (di !== null) { obj[key] = di; truncated++; return; }
+        }
         // smartTrim 有损且 opt-in；structured JSON 保持结构，走无损首尾截断。smartTrim 内部已保证
         // 只在确实比原文更短、且不比普通 head-tail 更大时才用诊断版，否则回退 head-tail。
         if (opts.trim && !looksStructured(text)) {
@@ -707,14 +782,14 @@ export function onRequest(body, ctx) {
     // "auto" injects breakpoints: missing options and every other value leave the client's own
     // markers exactly as sent, so installing the plugin never changes cache boundaries on its own.
     // Adding a breakpoint after a real history rewrite would mark a different prefix for caching.
-    if (!historyImages && !trimmed && !pruned.length && !(guard && guard.hasReference) && proto === "anthropic" && o.cacheControl === "auto") {
+    if (!historyImages && !trimmed && !structured && !pruned.length && !(guard && guard.hasReference) && proto === "anthropic" && o.cacheControl === "auto") {
       injectCacheControl(request, workRows[workRows.length - 1], deduped + truncated + imgDeduped === 0);
     }
     // 历史截断可能替换了某些条目/块，把它们写回入参的数组；未改动时 rows、request 与 body 同源，
     // 此赋值是幂等的（无改写）。全部逻辑都作用在 request/workRows 上，最后只需回写一次。
     if (o.debug) console.log("squeeze: " + proto + " dedupe=" + deduped + " truncate=" + truncated
       + " imgDedupe=" + imgDeduped + " historyImages=" + historyImages + " historyTrim=" + (trimmed ? 1 : 0)
-      + " historyPrune=" + pruned.length);
+      + " structured=" + (structured ? 1 : 0) + " historyPrune=" + pruned.length);
     if (o.debug && opts.chunks) console.log("squeeze: chunks " + JSON.stringify({ ...opts.chunks.used,
       stopped: opts.chunks.stopped, accepted: opts.chunks.accepted, builtFields: opts.chunks.builtFields }));
     return body;

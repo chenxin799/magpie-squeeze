@@ -26,6 +26,9 @@ const MARKERS = [
   /…\[已截断/,
   /\[(?:duplicate image omitted|historical image omitted|重复图片，已省略|历史图片，已省略)\]/,
   /\[\d+(?:\.\d+)? MB image left out here: [^\]\r\n]*\]/,
+  // Tool-aware structured distillation (0.5.0 AC3): an omission marker written by
+  // squeeze.structured.js. A field carrying one is never used or rewritten by the chunks search.
+  /\.\.\.\[structured trim:/,
 ];
 // Search the whole field. This runs only at index-build time (or once per rewritten target),
 // always after the field's characters were charged against a budget, so total work is bounded.
