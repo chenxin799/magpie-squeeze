@@ -3,6 +3,7 @@ import { planImages, isImagePlaceholder, isToolOutputItem, omitDuplicates, repla
 import { historyTrim } from "./squeeze.history.js";
 import { ChunkSearch, hasRewriteMarker } from "./squeeze.chunks.js";
 import { preparePrune, planPrune, pruneEnabled, hasProtectedFields, isPinnedField, isProtectedObj, PRUNE_PASS } from "./squeeze.prune.js";
+import { foldSnapshots } from "./squeeze.snapshots.js";
 import { signed, visitText } from "./squeeze.text.js";
 
 const TRUNC_SUFFIX = "\n...[truncated]";
@@ -646,6 +647,9 @@ export function onRequest(body, ctx) {
       if (o.debug) console.log("squeeze: " + proto + " protected=historyPrune image-only dedupe=" + imgDedupe);
       return body;
     }
+    // Fold stale same-target snapshots in place first, so trim and prune below see the reduced
+    // history bytes, and pin the row each marker points at so they keep it.
+    foldSnapshots(body, proto, o, guard);
     // Protect every field/row a live in-request reference still needs so neither trim nor prune changes
     // what the reference points at. Trim rewrites a copy-on-write body; prune works on its rows.
     let trimmed, request = body, pruned = [];
