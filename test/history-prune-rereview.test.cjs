@@ -146,6 +146,34 @@ test("R10: an image locator into an error result resolves to no usable original"
   assert.equal(run(body, "anthropic", { ...ON(), historyImageKeepTurns: 1 }).messages[0].content[0].type, "tool_result");
 });
 
+test("R11: a PARSED locator that cannot be validated still aborts the whole request (0 pruned)", () => {
+  // Positive control: the same shape prunes two old turns when no bad locator is present.
+  assert.ok(marks(run(anth([big("A"), big("B"), big("C")]), "anthropic", ON())) > 0);
+
+  const danglingExact = anth([big("A"), big("B"), big("C")]);
+  danglingExact.messages[danglingExact.messages.length - 1].content[0].content =
+    "current [identical to message 99 text 1, 5 chars omitted]";
+  assert.equal(marks(run(danglingExact, "anthropic", ON())), 0, "dangling exact locator aborts");
+
+  const danglingImage = anth([big("A"), big("B"), big("C")]);
+  danglingImage.messages[danglingImage.messages.length - 1].content[0].content =
+    "current [duplicate image omitted][original: message 1 content block 9, same image]";
+  assert.equal(marks(run(danglingImage, "anthropic", ON())), 0, "out-of-range image path aborts");
+
+  // A locator that points a "same image" at a text block names no origin -> still aborts.
+  const textNotImage = { messages: [
+    { role: "user", content: [{ type: "text", text: "source text" }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "a", name: "bash", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "a", is_error: false, content: big("A") }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "b", name: "bash", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "b", is_error: false, content: big("B") }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "cur", name: "bash", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "cur",
+      content: "current [duplicate image omitted][original: message 1 content block 1, same image]" }] },
+  ] };
+  assert.equal(marks(run(textNotImage, "anthropic", ON())), 0, "text block is not an image origin -> aborts");
+});
+
 test("four-protocol positive controls: eligible old success still prunes", () => {
   const okc = JSON.stringify({ ok: true, stdout: big("A") });
   const okg = { ok: true, stdout: big("A") };

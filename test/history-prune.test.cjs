@@ -316,13 +316,66 @@ test("an original pinned by a diff marker keeps its text; unpinned older turns s
   assert.match(body.messages[4].content[0].content, MARK, "B pruned");
 });
 
-test("a dangling or ambiguous reference aborts the whole request untouched", () => {
+test("a dangling or ambiguous parsed reference aborts the whole request untouched", () => {
   const dangling = threeTurns("[identical to message 99 text 1, 5 chars omitted]");
   assert.equal(pruneHistory(dangling, "anthropic", ON), 0);
   assert.equal(dangling.messages[4].content[0].content, big("B"));
+});
 
+test("a reserved-keyword fragment pins only its own field; other clean history turns still prune", () => {
+  // 0.4.3: `[9 lines omitted]` is not a verifiable locator. It only pins the current-turn field it
+  // sits in; A and B (clean history turns) still prune, and the dangling test above still fails closed.
   const unparseable = threeTurns("[9 lines omitted]");
-  assert.equal(pruneHistory(unparseable, "anthropic", ON), 0);
+  assert.equal(pruneHistory(unparseable, "anthropic", ON), 2, "A and B still prune");
+  assert.match(unparseable.messages[2].content[0].content, MARK, "A pruned");
+  assert.match(unparseable.messages[4].content[0].content, MARK, "B pruned");
+  assert.equal(unparseable.messages[8].content[0].content, "[9 lines omitted]", "current carrier kept verbatim");
+});
+
+test("a history tool_result with a reserved-keyword fragment is kept while another turn prunes", () => {
+  // 0.4.3: lossy/unparseable fragments name no locator, so they pin only their own field. The clean
+  // sibling history turn (B) still prunes, and A's carrier stays byte-for-byte.
+  for (const marker of ["lines omitted]", "[9 lines omitted]", "...[truncated]", "已省略"]) {
+    const body = threeTurns("clean current");
+    body.messages[2].content[0].content = big("A") + "\n" + marker;
+    assert.equal(pruneHistory(body, "anthropic", ON), 1, `${marker}: only B prunes`);
+    assert.equal(body.messages[2].content[0].content, big("A") + "\n" + marker, `${marker}: A kept verbatim`);
+    assert.match(body.messages[4].content[0].content, MARK, `${marker}: B pruned`);
+  }
+});
+
+test("a sibling tool_result in the same user message still prunes when one carries a fragment", () => {
+  const body = {
+    messages: [
+      { role: "user", content: "go" },
+      { role: "assistant", content: [
+        { type: "tool_use", id: "A", name: "bash", input: {} },
+        { type: "tool_use", id: "B", name: "bash", input: {} } ] },
+      { role: "user", content: [
+        { type: "tool_result", tool_use_id: "A", is_error: false, content: big("A") + "\n[9 lines omitted]" },
+        { type: "tool_result", tool_use_id: "B", is_error: false, content: big("B") } ] },
+      { role: "assistant", content: [{ type: "tool_use", id: "C", name: "bash", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "C", is_error: false, content: big("C") }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "cur", name: "bash", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "cur", content: "current" }] },
+    ],
+  };
+  assert.equal(pruneHistory(body, "anthropic", ON), 1, "only the clean sibling prunes");
+  assert.equal(body.messages[2].content[0].content, big("A") + "\n[9 lines omitted]", "fragment sibling kept verbatim");
+  assert.match(body.messages[2].content[1].content, MARK, "clean sibling pruned in the same user message");
+});
+
+test("reserved keywords in system or tools do not prevent pruning in messages", () => {
+  const marker = "note: [9 lines omitted] and lines omitted] and chars omitted] and 已省略";
+  const withSystem = anth([BIG, BIG], { 0: false, 1: false });
+  withSystem.system = marker;
+  assert.equal(pruneHistory(withSystem, "anthropic", ON), 1, "system fragment does not block message pruning");
+  assert.match(withSystem.messages[2].content[0].content, MARK);
+
+  const withTools = anth([BIG, BIG], { 0: false, 1: false });
+  withTools.tools = [{ name: "bash", description: marker, input_schema: {} }];
+  assert.equal(pruneHistory(withTools, "anthropic", ON), 1, "tools fragment does not block message pruning");
+  assert.match(withTools.messages[2].content[0].content, MARK);
 });
 
 test("an image locator must resolve to a real inline image; a text block does not count", () => {
