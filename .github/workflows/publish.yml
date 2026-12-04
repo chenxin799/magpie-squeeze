@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  packages: write
 
 concurrency:
   group: publish-${{ github.ref }}
@@ -18,6 +19,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      # --- npmjs.com (the real, installable package; unscoped name) ---
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -32,8 +35,27 @@ jobs:
       - name: Test
         if: steps.gate.outputs.publish == 'true'
         run: node --test
-      - name: Publish
+      - name: Publish to npmjs
         if: steps.gate.outputs.publish == 'true'
         run: npm publish --registry=https://registry.npmjs.org
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      # --- GitHub Packages (scoped mirror, so the repo's Packages tab is populated) ---
+      # GitHub Packages only accepts scoped names, so we publish a copy repacked as
+      # @<owner>/<name>. This is a mirror only; the real package stays unscoped on npm.
+      - name: Repack as scoped mirror
+        if: steps.gate.outputs.publish == 'true'
+        run: |
+          mkdir ghp-mirror
+          npm pack --pack-destination ghp-mirror
+          cd ghp-mirror
+          tar xzf *.tgz
+          cd package
+          node -e "const f='package.json',p=require('./'+f);p.name='@${{ github.repository_owner }}/'+p.name;p.publishConfig={registry:'https://npm.pkg.github.com'};require('fs').writeFileSync(f,JSON.stringify(p,null,2))"
+      - name: Publish to GitHub Packages
+        if: steps.gate.outputs.publish == 'true'
+        run: npm publish --access public --registry=https://npm.pkg.github.com
+        working-directory: ghp-mirror/package
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
