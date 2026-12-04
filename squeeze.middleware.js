@@ -2,7 +2,7 @@
 import { planImages, isImagePlaceholder, isToolOutputItem, omitDuplicates, replaceHistoryImages } from "./squeeze.images.js";
 import { historyTrim } from "./squeeze.history.js";
 import { ChunkSearch, hasRewriteMarker } from "./squeeze.chunks.js";
-import { preparePrune, planPrune, pruneEnabled, PRUNE_PASS } from "./squeeze.prune.js";
+import { preparePrune, planPrune, pruneEnabled, hasProtectedFields, PRUNE_PASS } from "./squeeze.prune.js";
 import { signed, visitText } from "./squeeze.text.js";
 
 const TRUNC_SUFFIX = "\n...[truncated]";
@@ -532,6 +532,61 @@ function injectCacheControl(body, last, allowMessage) {
   last.content[last.content.length - 1].cache_control = { type: "ephemeral" };
 }
 
+// Bounded scan of ONE writable row for anything that forbids a last-message-only image rewrite.
+// `protected`: the row (or a nested tool_result) carries an explicit cache breakpoint, a signature,
+// a thinking/redacted_thinking block, or an encrypted/reasoning field. `markers`: any plugin marker
+// or locator (existing text `text K` reference, image locator, or a previous prune/truncate marker),
+// which a type change could invalidate. JSON object strings (tool args) are decoded under the same
+// bound so an escaped locator is still seen. Any hit means: do not rewrite this row.
+const ROW_SCAN_NODES = 2048;
+function rowBlocked(row, proto, steps) {
+  let nodes = ROW_SCAN_NODES;
+  const seen = new Set();
+  const visit = (value, depth) => {
+    if (value === null || typeof value !== "object") return false;
+    if (depth > 8 || --nodes < 0 || seen.has(value)) return true;
+    seen.add(value);
+    if (hasProtectedFields(value)) return true;
+    return Object.keys(value).some((key) => {
+      if (steps && --steps.left < 0) return true;
+      let node = value[key];
+      if (typeof node === "string") {
+        // Every marker/locator contains "[", which base64 image payloads never do; skip the regex
+        // pass over multi-MB image data with one cheap character test first.
+        if (node.indexOf("[") !== -1 && hasRewriteMarker(node)) return true;
+        const head = node.trimStart();
+        if (head[0] === "{" && node.length <= 262144) {
+          let parsed;
+          try { parsed = JSON.parse(node); } catch (e) { return false; }
+          if (parsed && typeof parsed === "object") return visit(parsed, depth + 1);
+        }
+        return false;
+      }
+      return visit(node, depth + 1);
+    });
+  };
+  return visit(row, 0);
+}
+
+// The only pass allowed after a KNOWN protection stop: standalone dedupe of duplicate images in the
+// current writable message. It never touches history, tool text, truncation or cache boundaries, and
+// it bails out when the current row itself is protected or carries a marker (fail-closed).
+function imageOnlyPass(body, proto, o, guard) {
+  if (o.imageDedupe === false) return 0;
+  // A top-level cache breakpoint may cover the current row too, so a type change there is not
+  // provably outside its cached prefix. Keep the whole request as sent (system-local and
+  // history-only breakpoints are fine: the narrow pass never touches those rows).
+  if (body.cache_control != null) return 0;
+  // A verified reference that lands on the current row, or forward onto a later row, may name a slot
+  // inside the current message; a type change could renumber or delete it. Skip (fail-closed) rather
+  // than risk invalidating a reference the full precheck proved is live.
+  if (guard && (guard.referenceFinalRow || guard.referenceForward)) return 0;
+  const rows = proto === "responses" ? body.input : proto === "gemini" ? body.contents : body.messages;
+  if (!Array.isArray(rows) || !rows.length) return 0;
+  if (rowBlocked(rows[rows.length - 1], proto, { left: MAX_HISTORY_FIELDS })) return 0;
+  return omitDuplicates(planImages(body, proto, o));
+}
+
 export function onRequest(body, ctx) {
   try {
     if (!body || !ctx) return;
@@ -569,22 +624,27 @@ export function onRequest(body, ctx) {
     const pruneOn = pruneEnabled(pruneValue, proto);
     let guard = null;
     if (pruneOn) {
-      try { guard = preparePrune(body, proto, pruneValue); } catch (e) { if (e && e.code === PRUNE_PASS) return; throw e; }
+      // preparePrune completes its reference and budget checks regardless of where a protected field
+      // sits, so `guard.protected` is order-independent. Any unsafe/unknown reference or an exhausted
+      // budget still throws PRUNE_PASS and passes the whole request through unchanged.
+      guard = preparePrune(body, proto, pruneValue);
+    }
+    // A request the preflight marks protected never runs historyTrim or prune planning (both would
+    // act on the protected history). Only a strictly narrower, independently-guarded pass may resume.
+    if (guard && guard.protected) {
+      const imgDedupe = imageOnlyPass(body, proto, o, guard);
+      if (o.debug) console.log("squeeze: " + proto + " protected=historyPrune image-only dedupe=" + imgDedupe);
+      return body;
     }
     // Protect every field/row a live in-request reference still needs so neither trim nor prune changes
     // what the reference points at. Trim rewrites a copy-on-write body; prune works on its rows.
     let trimmed, request = body, pruned = [];
     if (pruneOn) {
-      try {
-        trimmed = historyTrim(body, proto, o.historyTrim, guard);
-        request = trimmed || body;
-        const prerows = proto === "responses" ? request.input : proto === "gemini" ? request.contents : request.messages;
-        pruned = planPrune(prerows, proto, guard);
-        for (const entry of pruned) entry.obj[entry.key] = entry.marker;
-      } catch (e) {
-        if (e && e.code === PRUNE_PASS) return; // late budget/verification failure: pass the whole body through
-        throw e;
-      }
+      trimmed = historyTrim(body, proto, o.historyTrim, guard);
+      request = trimmed || body;
+      const prerows = proto === "responses" ? request.input : proto === "gemini" ? request.contents : request.messages;
+      pruned = planPrune(prerows, proto, guard);
+      for (const entry of pruned) entry.obj[entry.key] = entry.marker;
     } else {
       trimmed = historyTrim(body, proto, o.historyTrim);
     }

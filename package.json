@@ -1,6 +1,6 @@
 {
   "name": "magpie-squeeze",
-  "version": "0.4.0",
+  "version": "0.4.2",
   "description": "Compress repeated context and uploaded images at the magpie gateway.",
   "type": "module",
   "license": "MIT",
@@ -74,8 +74,8 @@
       "cacheControl": "off"
     },
     "summary": {
-      "zh": "默认重新编码上传图片、省略重复图片，并默认开启工具结果去重（content-chunks）与旧工具结果省略；可用 toolDedupe:false / historyPrune:false 显式关闭。图像磁盘缓存在 Magpie 数据目录之外的 $XDG_CACHE_HOME/magpie-squeeze/img-v3（未设置时为 ~/.cache/magpie-squeeze/img-v3），卸载插件后仍保留，可手动清理。",
-      "en": "Re-encodes uploaded images, omits duplicates, and by default dedupes tool results (content-chunks) and prunes old tool results; disable explicitly with toolDedupe:false / historyPrune:false. The image disk cache lives outside Magpie's data directory at $XDG_CACHE_HOME/magpie-squeeze/img-v3 (~/.cache/magpie-squeeze/img-v3 when unset) and is kept after uninstalling; remove it manually."
+      "zh": "默认改写工具结果：本轮工具结果去重（content-chunks）与旧工具结果省略（historyPrune）默认开启，且默认会把重复图片替换为占位符；这通常会让下一轮提示前缀缓存更难复用（单次请求字节变少，但不保证计费更低）。旧的成功工具结果会被一行标记取代，模型将看不到其原文（有损）。少数保护性场景（显式 cache_control、签名/redacted thinking、加密字段等）只做当前消息内的安全重复图片省略。回退：toolDedupe:false / historyPrune:false。图像磁盘缓存在 Magpie 数据目录之外的 $XDG_CACHE_HOME/magpie-squeeze/img-v3（未设置时为 ~/.cache/magpie-squeeze/img-v3），卸载插件后仍保留，可手动清理。",
+      "en": "By default this rewrites tool output: this turn's tool-result dedupe (content-chunks) and old tool-result pruning (historyPrune) are on, and duplicate images are replaced with placeholders; that usually makes the next turn's prompt-prefix cache harder to reuse (fewer bytes per request, not a guaranteed lower bill). Old successful tool results are replaced by a one-line marker, so the model no longer sees their original text (lossy). A few protected requests (explicit cache_control, signed/redacted thinking, encrypted fields) get only safe same-message duplicate-image omission. Roll back with toolDedupe:false / historyPrune:false. The image disk cache lives outside Magpie's data directory at $XDG_CACHE_HOME/magpie-squeeze/img-v3 (~/.cache/magpie-squeeze/img-v3 when unset) and is kept after uninstalling; remove it manually."
     }
   }
 }

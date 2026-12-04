@@ -7,8 +7,25 @@ import { collectResults } from "./squeeze.prune.protocol.js";
 const MAX_NODES = 16384;
 const MAX_BYTES = 16 * 1024 * 1024;
 export const PRUNE_PASS = "PRUNE_PASS";
-// A verification/budget failure that must become a whole-request pass-through.
-const stop = () => { const e = new Error("historyPrune: pass through"); e.code = PRUNE_PASS; throw e; };
+// A verification/budget failure that must become a whole-request pass-through. Protection is NOT a
+// failure here: the walk below records it and finishes its reference/budget checks, so the outcome
+// is independent of object key order. The middleware reads `guard.protected` and only then decides
+// whether a strictly narrower, independently-guarded pass is safe. Any unsafe/unknown reference or an
+// exhausted budget still throws and passes the whole request through unchanged.
+const stop = () => {
+  const e = new Error("historyPrune: pass through");
+  e.code = PRUNE_PASS;
+  throw e;
+};
+// The exact field set the preflight treats as protected. Shared so the middleware can re-scan just
+// the current writable row before it considers any narrower pass.
+export function hasProtectedFields(v) {
+  return v !== null && typeof v === "object" && !Array.isArray(v) && (
+    v.thought === true || v.type === "thinking" || v.type === "redacted_thinking" ||
+    v.type === "reasoning" || v.encrypted_content != null || v.signature != null ||
+    v.thoughtSignature != null || v.thought_signature != null || v.cache_control != null ||
+    v.cachedContent != null || v.cached_content != null);
+}
 const record = x => x !== null && typeof x === "object" && !Array.isArray(x);
 const integer = (n, d, lo, hi) => Number.isSafeInteger(n) && n >= lo && n <= hi ? n : d;
 export function pruneEnabled(raw, proto) {
@@ -37,6 +54,13 @@ function checkReferences(body, rows, proto, spend, budget) {
   const pinnedRows = new Set(), textSourceRows = new Set(), imagePins = new Set();
   const textRows = new Map(), lineCounts = new Map(), images = new Map();
   let nodes = MAX_NODES, hasReference = false;
+  // Protection is accumulated, not thrown: the walk always completes, so the reference and budget
+  // checks below run no matter where a protected field sits in key order. A reference that lands on
+  // the current (last) row, or forward onto any later row, is recorded separately so the narrow
+  // image-only path can conservatively skip it (it sees neither pinnedRows nor textSourceRows).
+  let protectedField = false;
+  const finalRow = rows.length - 1;
+  let referenceFinalRow = false, referenceForward = false;
   function source(row, ordinal) {
     if (!textRows.has(row)) {
       // Bound the property reads by what is left of the shared budget: visitText stops after
@@ -93,9 +117,12 @@ function checkReferences(body, rows, proto, spend, budget) {
         if (m[1]) {
           row = Number(m[1]) - 1;
           if (row < 0 || row >= rows.length || (carrier >= 0 && row > carrier)) stop();
+          if (carrier >= 0 && row >= carrier) referenceForward = true;
+          if (row >= finalRow) referenceFinalRow = true;
           image(row, m[2]);
         } else {
           if (carrier < 0) stop();
+          if (carrier >= finalRow) referenceFinalRow = true;
           image(0, m[2], carrier);
         }
       } else {
@@ -107,6 +134,8 @@ function checkReferences(body, rows, proto, spend, budget) {
         row = Number(m[kind === "edge" ? 2 : 1]) - 1;
         ordinal = Number(m[kind === "edge" ? 3 : 2]);
         if (row < 0 || row >= rows.length || (carrier >= 0 && row >= carrier)) stop();
+        if (carrier >= 0 && row >= carrier) referenceForward = true;
+        if (row >= finalRow) referenceFinalRow = true;
         pinnedRows.add(row); textSourceRows.add(row);
         const value = source(row, ordinal);
         if (kind === "exact" && Number(m[3]) !== value.length) stop();
@@ -141,6 +170,7 @@ function checkReferences(body, rows, proto, spend, budget) {
       for (const v of value) walkDecoded(v, carrier);
       return;
     }
+    if (hasProtectedFields(value)) protectedField = true;
     for (const key in value) { scan(key, carrier); walkDecoded(value[key], carrier); }
   }
   function walk(value, row, depth) {
@@ -153,10 +183,10 @@ function checkReferences(body, rows, proto, spend, budget) {
       for (let i = 0; i < value.length; i++) walk(value[i], value === rows ? i : row, depth + 1);
       return;
     }
-    if (value.thought === true || value.type === "thinking" || value.type === "redacted_thinking" ||
-      value.type === "reasoning" || value.encrypted_content != null || value.signature != null ||
-      value.thoughtSignature != null || value.thought_signature != null || value.cache_control != null ||
-      value.cachedContent != null || value.cached_content != null) stop();
+    // A protected field is recorded and the walk CONTINUES, so the reference and budget checks below
+    // still run to completion. This makes the outcome independent of key order: whether a protected
+    // field is seen before or after a reference cannot hide an unsafe reference or a budget overrun.
+    if (hasProtectedFields(value)) protectedField = true;
     for (const key in value) {
       // Object keys can themselves contain model-visible text (notably structured response data).
       scan(key, row);
@@ -164,7 +194,8 @@ function checkReferences(body, rows, proto, spend, budget) {
     }
   }
   walk(body, -1, 0);
-  return { pinnedRows, textSourceRows, imagePins, hasReference };
+  return { pinnedRows, textSourceRows, imagePins, hasReference,
+    protected: protectedField, referenceFinalRow, referenceForward };
 }
 
 export function preparePrune(body, proto, raw) {
@@ -183,6 +214,9 @@ export function preparePrune(body, proto, raw) {
 // middleware can choose the whole-request fallback. `guard` is null when prune is off.
 export function planPruneStrict(rows, proto, guard) {
   if (!guard) return [];
+  // A protected request is never pruned, whichever caller reaches here (the middleware already
+  // returns earlier; this keeps pruneHistory and any direct caller fail-closed too).
+  if (guard.protected) return [];
   const { candidates, totalBytes } = collectResults(rows, proto, guard.spend);
   const plan = [];
   let remaining = totalBytes;
