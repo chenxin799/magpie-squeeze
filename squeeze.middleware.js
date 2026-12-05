@@ -640,7 +640,7 @@ function wholeProtected(guard) {
 // The only pass allowed after a KNOWN protection stop: standalone dedupe of duplicate images in the
 // current writable message. It never touches history, tool text, truncation or cache boundaries, and
 // it bails out when the current row itself is protected or carries a marker (fail-closed).
-function imageOnlyPass(body, proto, o, guard) {
+function imageOnlyPass(body, proto, o, guard, state) {
   if (o.imageDedupe === false) return 0;
   // A top-level cache breakpoint may cover the current row too, so a type change there is not
   // provably outside its cached prefix. Keep the whole request as sent (system-local and
@@ -655,7 +655,7 @@ function imageOnlyPass(body, proto, o, guard) {
   // The current row is inside the cached prefix if a breakpoint sits on it or on a later row.
   if (guard && rows.length - 1 <= guard.protectedThroughRow) return 0;
   if (rowBlocked(rows[rows.length - 1], proto, { left: MAX_HISTORY_FIELDS })) return 0;
-  return omitDuplicates(planImages(body, proto, o));
+  return omitDuplicates(planImages(body, proto, o, state));
 }
 
 export function onRequest(body, ctx) {
@@ -730,7 +730,9 @@ export function onRequest(body, ctx) {
     // Only a top-level breakpoint or cached content keeps the whole request as sent. Any other
     // protection handled by the preflight is narrower and leaves just the affected rows/fields verbatim.
     if (wholeProtected(guard)) {
-      const imgDedupe = imageOnlyPass(body, proto, o, guard);
+      // The whole request stays as sent, so the narrow image pass is a transaction of its own: if it
+      // too runs out of budget it commits nothing at all.
+      const imgDedupe = imageOnlyPass(body, proto, o, guard, { failed: false });
       if (o.debug) console.log("squeeze: " + proto + " protected=historyPrune image-only dedupe=" + imgDedupe);
       if (metricsOn) {
         const after = (!bytesEstimated && imgDedupe > 0) ? metricsWire(body) : before;
@@ -784,8 +786,12 @@ export function onRequest(body, ctx) {
       else body.messages = (workRows = trimmed.messages);
       request = body;
     }
-    // Build text locators against the same block order the provider will receive.
-    const historyImages = replaceHistoryImages(request, proto, o, guard);
+    // Build text locators against the same block order the provider will receive. The history pass and
+    // the current row's duplicate-image pass share one verdict object: if certifying the history runs
+    // out of budget, the history rewrite is skipped AND the current row's planned omissions are
+    // dropped, so the request keeps every image it was sent with instead of losing just the newest one.
+    const images = { failed: false };
+    const historyImages = replaceHistoryImages(request, proto, o, guard, images);
     let index, deduped = 0, truncated = 0, imgDeduped = 0;
     const work = { left: Math.min(opts.scanMax, MAX_DIFF_WORK), exactLeft: opts.scanMax,
       hunkLeft: Math.min(opts.scanMax, MAX_DIFF_WORK), hunkTriesLeft: MAX_HUNK_TRIES };
@@ -841,7 +847,7 @@ export function onRequest(body, ctx) {
     // The current row is inside the cached prefix when a breakpoint sits on it or on a later row;
     // then this turn's duplicate-image omission is skipped so the prefix stays byte-identical.
     if (o.imageDedupe !== false && !(guard && currentRow <= guard.protectedThroughRow)) {
-      imgDeduped = omitDuplicates(planImages(request, proto, o));
+      imgDeduped = omitDuplicates(planImages(request, proto, o, images));
     }
     // Adding a breakpoint after changing history would mark a different prefix for caching. Both
     // history-image omission (historyImages) and historyTrim rewrites change the history prefix, so

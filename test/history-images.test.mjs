@@ -384,3 +384,133 @@ test("scan and traversal budgets bound pruning", () => {
   assert.equal(replaceHistoryImages(tooMany, "gemini", KEEP_ONE), 0);
   assert.deepEqual(tooMany.contents[0].parts[0], f.image());
 });
+
+// ---------------------------------------------------------------------------
+// One request, one image transaction. The history pass certifies the request with a bounded node
+// budget (MAX_NODES = 4096). A transcript with more content blocks than that used to make the history
+// pass return 0 silently, while the middleware still ran the current row's duplicate-image pass — so
+// the client's newest picture was replaced by a locator placeholder and the history it points at was
+// never rewritten. Either the whole image pass stands, or none of it does.
+// ---------------------------------------------------------------------------
+
+// The pathological shape: `rows` alternating rows with `blocks` content blocks each plus the current
+// row, which carries the same image twice (one duplicate to omit) after an old copy of those bytes.
+const OLD_BYTES = "AwQF".repeat(300);
+function oversizedHistory(protocol, historyRows, blocksPerRow, breakpoint) {
+  const f = formats[protocol];
+  const items = [];
+  for (let i = 0; i < historyRows; i++) {
+    const content = [];
+    for (let b = 0; b < blocksPerRow - 1; b++) content.push(f.text(`t${i} b${b} ` + "z".repeat(60)));
+    // Row 2 holds the old original the current row's duplicate would point at.
+    content.push(i === 2 ? f.image(OLD_BYTES) : f.text(`tail ${i} ` + "y".repeat(30)));
+    items.push(f.user(...content));
+    items.push(f.reply());
+  }
+  // The breakpoint rides a trailing text block, never an image: every protocol's image reader rejects
+  // a block carrying an extra key, so a breakpoint on the picture would quietly disable the very
+  // duplicate-image step this shape is meant to exercise.
+  const end = f.text("end");
+  if (breakpoint) end.cache_control = { type: "ephemeral" };
+  items.push(f.user(f.text("now"), f.image(OLD_BYTES), f.image(OLD_BYTES), end));
+  return f.body(items);
+}
+
+function rowsOf(protocol, body) {
+  return protocol === "responses" ? body.input : protocol === "gemini" ? body.contents : body.messages;
+}
+
+for (const protocol of ["anthropic", "chat", "responses", "gemini"]) {
+  test(`${protocol}: a history budget failure commits no image rewrite at all`, () => {
+    const body = oversizedHistory(protocol, 200, 22, true);
+    const f = formats[protocol];
+    // Sanity: the transcript really is over the planner's node budget.
+    const rows = rowsOf(protocol, body);
+    const total = rows.reduce((n, row) => {
+      const parts = f.parts(row);
+      return n + (Array.isArray(parts) ? parts.length : 0);
+    }, 0);
+    assert.ok(total > 4096, `${protocol}: ${total} blocks exceeds the planner's MAX_NODES`);
+    const before = structuredClone(body);
+
+    onRequest(body, { protocol, options: { historyImageKeepTurns: 1 } });
+    // Before the fix this request came out with historyImages=0 and imgDedupe=1: the newest picture
+    // became a locator placeholder naming an original that was never rewritten.
+    assert.deepEqual(body, before, `${protocol}: nothing is rewritten, history or current row`);
+    assert.equal(JSON.stringify(body).includes("[duplicate image omitted]"), false,
+      `${protocol}: the current row's duplicate image is not replaced`);
+  });
+}
+
+test("the same shape below the node budget still omits both history and duplicate images", () => {
+  // Positive control for the cases above: the outcome is budget-driven, not shape-driven.
+  for (const protocol of ["anthropic", "chat", "responses", "gemini"]) {
+    const f = formats[protocol];
+    const body = oversizedHistory(protocol, 20, 4, false);
+    // Well under the node budget: 20 turns x 4 blocks x 2 rows + the current row.
+    assert.ok(rowsOf(protocol, body).length < 60, protocol);
+    onRequest(body, { protocol, options: { historyImageKeepTurns: 1 } });
+    const wire = JSON.stringify(body);
+    assert.ok(wire.includes(PLACEHOLDER), `${protocol}: the old image is still omitted`);
+    assert.ok(wire.includes("[duplicate image omitted]"), `${protocol}: the duplicate is still omitted`);
+    const rows = rowsOf(protocol, body);
+    const current = f.parts(rows[rows.length - 1]);
+    const images = current.filter(part => part && (part.type === "image" || part.type === "image_url"
+      || part.type === "input_image" || part.inlineData !== undefined || part.inline_data !== undefined));
+    assert.equal(images.length, 1, `${protocol}: the first current copy is retained, the duplicate is a placeholder`);
+  }
+});
+
+test("a middleware history budget failure drops the shared current-row image plan", () => {
+  // The planner itself must refuse to plan duplicate omission once the shared verdict says the
+  // history pass could not certify the request: an unverified origin could be the very copy a locator
+  // would point at.
+  const f = formats.anthropic;
+  const body = f.body([f.user(f.image(OLD_BYTES)), f.reply(), f.user(f.image(OLD_BYTES), f.image(OLD_BYTES))]);
+  const shared = { failed: true };
+  assert.equal(omitDuplicates(planImages(body, "anthropic", KEEP_ONE, shared)), 0);
+  assert.equal(omitDuplicates(planImages(body, "anthropic", {}, shared)), 0);
+  assert.equal(JSON.stringify(body).includes("[duplicate image omitted]"), false);
+  // Without the verdict the same body is planned normally.
+  assert.equal(omitDuplicates(planImages(body, "anthropic", KEEP_ONE)), 1);
+});
+
+test("a traversal node exhaustion is a budget verdict; a policy stop is not", () => {
+  // Node exhaustion reports through `state` so the caller can cancel the request's image commit.
+  const f = formats.gemini;
+  const rows = [f.user(f.image(OLD_BYTES)), f.reply()];
+  for (let i = 0; i < 300; i++) rows.push(f.user(...Array(15).fill(f.text("pad"))));
+  rows.push(f.user(f.text("now"), f.image(OLD_BYTES), f.image(OLD_BYTES)));
+  const exhausted = {};
+  assert.equal(replaceHistoryImages(f.body(rows), "gemini", KEEP_ONE, undefined, exhausted), 0);
+  assert.equal(exhausted.failed, true, "the plan reported the budget failure");
+
+  // A protected row (its own cache breakpoint) is a policy answer, not a budget answer: no verdict.
+  const clean = f.body([f.user(f.image(OLD_BYTES)), f.reply(),
+    { ...f.user(f.text("now")), cache_control: { type: "ephemeral" } }]);
+  const policyState = {};
+  assert.equal(replaceHistoryImages(clean, "gemini", KEEP_ONE, undefined, policyState), 0);
+  assert.equal(policyState.failed, undefined, "protection is not reported as a budget failure");
+  assert.equal(JSON.stringify(clean).includes(PLACEHOLDER), false);
+});
+
+test("a downstream traversal budget still bounds the pass without a request-wide verdict", () => {
+  // `scanMax` is the documented one-shot per-request character cap. Exhausting it stops the pass
+  // where it is; it is not the node-budget verdict that cancels the request's other image stages.
+  const f = formats.gemini;
+  const body = f.body([f.user(f.image(), f.image("AAEC".repeat(20)), f.image("AA==")), f.reply(), f.user(f.text("now"))]);
+  const capped = {};
+  assert.equal(replaceHistoryImages(body, "gemini", { ...KEEP_ONE, scanMax: 0 }, undefined, capped), 0);
+  assert.equal(capped.failed, undefined, "a zero char cap is not a traversal-budget verdict");
+  // A relaxed cap that still runs out mid-pass is the same bounded pass: it stops where the budget
+  // ends without claiming the whole request's image work failed.
+  const partial = f.body([f.user(f.image(), f.image("AAEC".repeat(20)), f.image("AA==")), f.reply(), f.user(f.text("now"))]);
+  const budgeted = {};
+  assert.equal(replaceHistoryImages(partial, "gemini", { ...KEEP_ONE, scanMax: 80 }, undefined, budgeted), 1);
+  assert.equal(budgeted.failed, undefined);
+  // The original case from the existing suite keeps its exact expectation with an ample cap.
+  const ample = f.body([f.user(f.image()), f.reply(), f.user(f.text("now"))]);
+  const full = {};
+  assert.equal(replaceHistoryImages(ample, "gemini", KEEP_ONE, undefined, full), 1);
+  assert.equal(full.failed, undefined);
+});

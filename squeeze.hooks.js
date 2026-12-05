@@ -395,7 +395,9 @@ export async function onRequest(body, ctx) {
     if (!body || typeof body !== "object" || !ctx || ctx.signal?.aborted) return;
     const start = performance.now();
     const o = Object.assign({}, DEFAULTS, ctx.options || {});
-    const slots = planImages(body, ctx.protocol, o);
+    // The hook runs before the middleware, so its duplicate excavation is governed by the same
+    // transaction: a planner that ran out of budget while certifying the history planned nothing.
+    const slots = planImages(body, ctx.protocol, o, { failed: false });
     if (!slots.length) {
       ctx.report?.("empty", 0);
       return;

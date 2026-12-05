@@ -50,6 +50,15 @@ export function isToolOutputItem(item, proto) {
     && (item.type === "function_call_output" || item.type === "custom_tool_call_output");
 }
 
+// The image work of one request is one transaction. A planner that runs out of traversal budget while
+// certifying the history reports that through the caller's `state`, and the middleware then commits no
+// image rewrite at all for that request: either the whole image pass stands or the request goes on
+// exactly as the client sent it. Otherwise a request whose history exceeded MAX_NODES would come out
+// with the history untouched but the current turn's picture replaced.
+function failBudget(state) {
+  if (state) state.failed = true;
+}
+
 function historyImageMode(options) {
   return options && options.historyImagePlaceholder === IMAGE_SLIM_OPTION ? IMAGE_SLIM_OPTION : "text";
 }
@@ -253,8 +262,14 @@ function keepTurns(options, protocol) {
   return keep;
 }
 
-function historyEnd(items, proto, keep, chars) {
-  if (!keep || !chars || items.length > MAX_NODES) return 0;
+function historyEnd(items, proto, keep, chars, state) {
+  if (!keep || !chars) return 0;
+  // A bounded traversal that runs out is a budget failure, not a protection verdict: the caller must
+  // then leave the whole request's images as sent rather than rewrite only the parts it still reached.
+  if (items.length > MAX_NODES) {
+    failBudget(state);
+    return 0;
+  }
   let nodes = MAX_NODES - items.length;
   const turns = [];
   let previous = 0;
@@ -263,7 +278,10 @@ function historyEnd(items, proto, keep, chars) {
   const mergeUsers = proto === "anthropic" || proto === "gemini";
   for (let i = 0; i < items.length; i++) {
     const parts = rowContent(items[i], proto);
-    if (Array.isArray(parts) && (nodes -= parts.length) < 0) return 0;
+    if (Array.isArray(parts) && (nodes -= parts.length) < 0) {
+      failBudget(state);
+      return 0;
+    }
     const input = turnInput(items[i], proto);
     if (input === 0) userRunHasPrompt = false;
     if (input === -1 && previous !== -1) toolStart = i;
@@ -311,9 +329,15 @@ function markImageReference(text, row, pinned) {
   return true;
 }
 
-function inspectHistory(blocks, proto, row, pinned, budget, depth, pruning) {
+function inspectHistory(blocks, proto, row, pinned, budget, depth, pruning, state) {
   if (!Array.isArray(blocks)) return markImageReference(blocks, row, pinned);
-  if (blocks.length > budget.nodes || depth > MAX_TOOL_DEPTH) return false;
+  // Depth is a format limit (fail closed, the row stays as sent). Running out of nodes is a budget
+  // limit: it says nothing about the row, so it must abort the whole image pass instead.
+  if (depth > MAX_TOOL_DEPTH) return false;
+  if (blocks.length > budget.nodes) {
+    failBudget(state);
+    return false;
+  }
   budget.nodes -= blocks.length;
   for (const block of blocks) {
     if (pruning && proto === "anthropic" && block) {
@@ -326,7 +350,7 @@ function inspectHistory(blocks, proto, row, pinned, budget, depth, pruning) {
     }
     if (!markImageReference(block.text, row, pinned)) return false;
     if (proto === "anthropic" && block.type === "tool_result"
-      && !inspectHistory(block.content, proto, row, pinned, budget, depth + 1, pruning)) return false;
+      && !inspectHistory(block.content, proto, row, pinned, budget, depth + 1, pruning, state)) return false;
   }
   return true;
 }
@@ -335,8 +359,8 @@ function inspectHistory(blocks, proto, row, pinned, budget, depth, pruning) {
 // which rows/objects are protected (a message-row breakpoint protects its prefix; signed blocks pin
 // themselves), so the coarse "any breakpoint anywhere" bailout is skipped for `system`/`tools` and for
 // message rows; those are instead honored row-by-row by the callers below.
-function historyPolicy(body, items, proto, keep, chars, guard) {
-  const end = historyEnd(items, proto, keep, chars);
+function historyPolicy(body, items, proto, keep, chars, guard, state) {
+  const end = historyEnd(items, proto, keep, chars, state);
   if (!end) return null;
   const pinned = new Set();
   const inspection = { nodes: MAX_NODES - items.length };
@@ -344,13 +368,13 @@ function historyPolicy(body, items, proto, keep, chars, guard) {
     if (proto === "anthropic") {
       if (body.cache_control != null) return null;
       for (const blocks of [body.system, body.tools]) {
-        if (Array.isArray(blocks) && !inspectHistory(blocks, proto, 0, null, inspection, 0, true)) return null;
+        if (Array.isArray(blocks) && !inspectHistory(blocks, proto, 0, null, inspection, 0, true, state)) return null;
       }
     }
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
       if (proto === "anthropic" && item && item.cache_control != null) return null;
-      if (!inspectHistory(rowContent(item, proto), proto, i + 1, pinned, inspection, 0, true)) return null;
+      if (!inspectHistory(rowContent(item, proto), proto, i + 1, pinned, inspection, 0, true, state)) return null;
     }
     return { end, pinned };
   }
@@ -365,21 +389,21 @@ function historyPolicy(body, items, proto, keep, chars, guard) {
     // A row inside the cached prefix is left byte-identical, so its own content never needs pinning.
     if (i <= guard.protectedThroughRow) continue;
     if (guard.pinnedRows.has(i) || guard.textSourceRows.has(i)) continue;
-    if (!inspectHistory(rowContent(items[i], proto), proto, i + 1, pinned, inspection, 0, false)) return null;
+    if (!inspectHistory(rowContent(items[i], proto), proto, i + 1, pinned, inspection, 0, false, state)) return null;
   }
   return { end, pinned };
 }
 
 // Replace old inline images in place. A request carrying a cache breakpoint or an unknown repeat
 // locator is left intact. Recognized locators pin just their original, including across host stages.
-export function replaceHistoryImages(body, protocol, options, guard) {
+export function replaceHistoryImages(body, protocol, options, guard, state) {
   if (!record(body)) return 0;
   const keep = keepTurns(options, protocol);
   if (!keep) return 0;
   const items = itemsOf(body, protocol);
   if (!Array.isArray(items)) return 0;
   const chars = scanChars(options);
-  const policy = historyPolicy(body, items, protocol, keep, chars, guard);
+  const policy = historyPolicy(body, items, protocol, keep, chars, guard, state);
   if (!policy) return 0;
   const { end, pinned } = policy;
   const budget = { nodes: MAX_NODES, chars };
@@ -445,7 +469,7 @@ function writableSlot(parts, i, proto, data, mime, detail, errorResult) {
   };
 }
 
-export function planImages(body, protocol, options) {
+export function planImages(body, protocol, options, state) {
   const slots = [];
   if (!record(body)) return slots;
   const items = itemsOf(body, protocol);
@@ -459,12 +483,14 @@ export function planImages(body, protocol, options) {
   const dedupeEnabled = !options || options.imageDedupe !== false;
   const keep = dedupeEnabled ? keepTurns(options, protocol) : 0;
   const chars = scanChars(options);
-  const policy = keep ? historyPolicy(body, items, protocol, keep, chars) : null;
+  const policy = keep ? historyPolicy(body, items, protocol, keep, chars, null, state) : null;
   const pinned = policy ? policy.pinned : keep ? new Set() : null;
   // A second planner pass must leave the original of a Bun same-message locator in place,
   // even when re-encoding made that original equal to another historical image.
-  const locatorsKnown = !keep || policy || inspectHistory(zone, protocol, last + 1, pinned, { nodes: MAX_NODES }, 0, false);
-  const dedupe = dedupeEnabled && locatorsKnown;
+  const locatorsKnown = !keep || policy || inspectHistory(zone, protocol, last + 1, pinned, { nodes: MAX_NODES }, 0, false, state);
+  // A history pass that ran out of budget has not established which current images are duplicates:
+  // the caller must then drop every planned omission as well as the history rewrite it skipped.
+  const dedupe = dedupeEnabled && locatorsKnown && !(state && state.failed);
   const groups = new Map();
   const copies = [];
   let unmatched = 0;
