@@ -13,6 +13,13 @@ export const STAGES = [
   "truncate", "imgDedupe", "snapshotFold", "structuredTrim", "inputPrune",
 ];
 
+// Request-level security-observability counts. Structural quantities only — how many messages and
+// tool-call / tool-result blocks the request carried, plus how many tool-call inputs were pruned —
+// so an operator can see request shape without any prompt text, tool arguments, tool results or keys.
+export const COUNTS = ["messages", "toolCalls", "toolResults", "inputPrune"];
+// Wall-clock spans (ms), stage-level and the whole onRequest. Numeric only; never carries payload.
+export const TIMING = ["onRequestMs", "preparePruneMs", "inputPruneMs"];
+
 const RING_MAX = 64;
 
 // UTF-8 字节数的纯 JS 回退（moejs 无 Buffer 时）。正确处理代理对：一个代理对 4 字节，
@@ -114,6 +121,27 @@ function sanitizeStages(raw) {
   return out;
 }
 
+// Same whitelist-and-narrow rule for the structural counts. All non-negative integers; 0 is a
+// meaningful count here (e.g. no tool calls), so every known key is kept rather than dropped.
+function sanitizeCounts(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const k of COUNTS) out[k] = nonNegInt(raw[k]);
+  return out;
+}
+
+// Per-stage wall-clock (ms, rounded to 0.1). `onRequestMs` is the whole synchronous middleware span.
+// These are timing observability only; a negative or non-finite value is dropped by the caller.
+function sanitizeTiming(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const k of TIMING) {
+    const v = raw[k];
+    if (typeof v === "number" && Number.isFinite(v) && v >= 0) out[k] = Math.round(v * 10) / 10;
+  }
+  return out;
+}
+
 // 把一条原始 entry 收窄为紧凑、无 PII 的摘要。白名单之外的一切字段都丢弃。
 function compactSummary(entry) {
   const e = entry && typeof entry === "object" ? entry : {};
@@ -137,6 +165,10 @@ function compactSummary(entry) {
   // A large body is measured by estimate gate only; surface that so a 0/approximate byte count is
   // never mistaken for an exact one. Omitted when false so the compact key set is unchanged.
   if (e.estimated === true) summary.estimated = true;
+  // Structural counts and wall-clock spans are only attached when the caller supplies them, so a
+  // pure-bytes caller keeps exactly the same compact key set as before.
+  if (e.counts && typeof e.counts === "object") summary.counts = sanitizeCounts(e.counts);
+  if (e.timing && typeof e.timing === "object") summary.timing = sanitizeTiming(e.timing);
   return summary;
 }
 

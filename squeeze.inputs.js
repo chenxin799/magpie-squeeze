@@ -312,23 +312,37 @@ function collectResults(proto, rows) {
 }
 
 // 配对：显式 id 优先；Gemini 无 id 时按行序就近配对。
+//
+// 等价于「对每个 call 线性扫描 results、取第一个 row 更大且未被占用的同 id 结果」，但用每 id 的
+// 游标 + 无 id 结果的单一有序指针实现 O(calls + results)。旧实现是 O(calls × results)：一个
+// 请求里上百个并列 tool_use / tool_result 时配对本身即二次方，成为同步 middleware 的卡顿来源。
+// calls 由 collectCalls 按行升序产出，同一 id 的 call 也按行升序，故游标只前进不回退；
+// 每个 id 的结果数组按 results 的枚举行序天然升序，跳过 row <= call.row 的结果与旧的 row 判定一致。
 function pairCalls(calls, results) {
-  const used = new Set();
+  const byId = new Map();
+  const idless = [];
+  for (const r of results) {
+    if (r.id != null) {
+      let arr = byId.get(r.id);
+      if (!arr) byId.set(r.id, (arr = []));
+      arr.push(r);
+    } else idless.push(r);
+  }
+  const cursor = new Map();
+  let idlessPtr = 0;
   for (const call of calls) {
     call.result = null;
-    let match = null;
     if (call.id != null) {
-      for (const r of results) {
-        if (used.has(r)) continue;
-        if (r.id === call.id && r.row > call.row) { match = r; break; }
-      }
+      const arr = byId.get(call.id);
+      if (!arr) continue;
+      let i = cursor.get(call.id) || 0;
+      while (i < arr.length && arr[i].row <= call.row) i++; // 只取严格晚于本调用的结果
+      if (i < arr.length) { call.result = arr[i]; i++; }   // 占用后游标前进，等价于旧的 used
+      cursor.set(call.id, i);
     } else {
-      for (const r of results) {
-        if (used.has(r)) continue;
-        if (r.id == null && r.row > call.row) { match = r; break; }
-      }
+      while (idlessPtr < idless.length && idless[idlessPtr].row <= call.row) idlessPtr++;
+      if (idlessPtr < idless.length) { call.result = idless[idlessPtr]; idlessPtr++; }
     }
-    if (match) { used.add(match); call.result = match; }
   }
 }
 
@@ -463,6 +477,38 @@ export function pruneToolInputs(body, proto, options, guard) {
 
   let pruned = 0;
 
+  // 覆盖证据索引（Strategy A 用）：只收「完整 Read/Write、非保护、且有成功配对结果」的调用，
+  // 按路径分组。每组按行号升序（calls 本身按行升序产出）。这样每个写调用查「之后最近的同路径
+  // 成功全量证据」只需二分，而旧实现是每个写调用再线性扫一遍 calls（O(writes × calls) 二次方）。
+  // 语义完全一致：证据仍是 fullRead/fullWrite、非 blockProtected、结果存在且无错。
+  const evidenceByPath = new Map();
+  if (opts.supersedeWrites) {
+    for (const c of calls) {
+      if (!(isFullRead(c) || isFullWrite(c))) continue;
+      if (blockProtected(c.block)) continue;
+      if (!c.result || c.result.error) continue;
+      const cp = callPath(c);
+      if (!cp) continue;
+      let arr = evidenceByPath.get(cp);
+      if (!arr) evidenceByPath.set(cp, (arr = []));
+      arr.push(c);
+    }
+  }
+  // 该路径上严格晚于 row、且行号最小的成功全量证据（arr 行号升序，二分取第一个 > row）。
+  const firstEvidenceAfter = (P, row) => {
+    const arr = evidenceByPath.get(P);
+    if (!arr || !arr.length) return null;
+    let lo = 0, hi = arr.length;
+    while (lo < hi) { const mid = (lo + hi) >>> 1; if (arr[mid].row <= row) lo = mid + 1; else hi = mid; }
+    return lo < arr.length ? arr[lo] : null;
+  };
+  // 失败调用之后、当前轮之前共有几个模型轮（starts 升序；currentStart 是最后一条，故恒 > callRow）。
+  const turnsBetween = (callRow) => {
+    let lo = 0, hi = starts.length;
+    while (lo < hi) { const mid = (lo + hi) >>> 1; if (starts[mid] <= callRow) lo = mid + 1; else hi = mid; }
+    return (starts.length - lo) - 1; // 排除最后一条 currentStart 自身
+  };
+
   // --- Strategy A: supersedeWrites ---
   if (opts.supersedeWrites) {
     for (const call of calls) {
@@ -472,19 +518,10 @@ export function pruneToolInputs(body, proto, options, guard) {
       if (!editable(call.row)) continue;
       if (blockProtected(call.block)) continue;
       if (hasRewriteMarker(JSON.stringify(call.payloadObj))) continue;
-      // 找到之后（行号更大）在同一 P 上的完整成功 Read/Write。
-      let supRow = -1, supCall = null;
-      for (const other of calls) {
-        if (other.row <= call.row) continue;
-        if (callPath(other) !== P) continue;
-        const full = isFullRead(other) || isFullWrite(other);
-        if (!full) continue;
-        if (blockProtected(other.block)) continue;
-        // 覆盖证据本身必须是成功的：有配对结果且无错误；无配对结果则不认定（保守）。
-        if (!other.result || other.result.error) continue;
-        if (supRow < 0 || other.row < supRow) { supRow = other.row; supCall = other; }
-      }
-      if (supRow < 0) continue;
+      // 找到之后（行号更大）在同一 P 上的完整成功 Read/Write（O(log n)，语义同旧的全量扫描）。
+      const supCall = firstEvidenceAfter(P, call.row);
+      if (!supCall) continue;
+      const supRow = supCall.row;
       // 若覆盖证据所在轮不早于当前轮/最近完整轮，也仍然可用（它只是证据，不改它）。
       const st = shortTarget(P);
       const makeMarker = (len) => "[input pruned: " + len + " chars of \""
@@ -509,7 +546,7 @@ export function pruneToolInputs(body, proto, options, guard) {
       if (hasRewriteMarker(JSON.stringify(call.payloadObj))) continue;
       if (!call.result || !call.result.error) continue;
       // turnsAfter = 失败调用之后、当前轮之前共有几个模型轮。
-      const turnsAfter = starts.filter((s) => s > call.row && s < currentStart).length;
+      const turnsAfter = turnsBetween(call.row);
       if (turnsAfter < opts.errorTurnDelay) continue;
       // Use the threshold (`opts.errorTurnDelay`), not the live `turnsAfter` distance, so the rewritten
       // historic marker stays byte-identical on all later turns and preserves upstream prefix caching.

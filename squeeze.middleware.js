@@ -13,6 +13,46 @@ const TRUNC_SUFFIX = "\n...[truncated]";
 // Above this body size `metrics` reports an estimated 0 instead of two full serialize+UTF-8 passes;
 // `metricsLog`/`debug` stage counts remain exact. Keeps the default-on metrics safe on large requests.
 const METRICS_EXACT_MAX_BYTES = 256 * 1024;
+// Wall-clock source for the optional per-request observability line. moejs's hot path has no Buffer;
+// use performance.now when present, else Date.now, so timing never throws on a constrained runtime.
+const nowMs = (typeof performance !== "undefined" && typeof performance.now === "function")
+  ? () => performance.now() : () => Date.now();
+
+// Structural counts for the observability line: messages plus tool-call / tool-result block counts,
+// per protocol. Reads only array lengths and `type`/`role` tags — never any text, tool argument,
+// tool result or key — so it is safe to log. A counting cost only; never mutates the body.
+function structuralCounts(rows, proto) {
+  let toolCalls = 0, toolResults = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const item = rows[i];
+    if (!item || typeof item !== "object") continue;
+    if (proto === "anthropic" || proto === "chat") {
+      if (Array.isArray(item.content)) {
+        for (const b of item.content) {
+          if (!b || typeof b !== "object") continue;
+          if (b.type === "tool_use") toolCalls++;
+          else if (b.type === "tool_result") toolResults++;
+        }
+      }
+      if (proto === "chat") {
+        if (Array.isArray(item.tool_calls)) toolCalls += item.tool_calls.length;
+        if (item.role === "tool") toolResults++;
+      }
+    } else if (proto === "responses") {
+      if (item.type === "function_call" || item.type === "custom_tool_call") toolCalls++;
+      else if (item.type === "function_call_output" || item.type === "custom_tool_call_output") toolResults++;
+    } else if (proto === "gemini") {
+      if (Array.isArray(item.parts)) {
+        for (const p of item.parts) {
+          if (!p || typeof p !== "object") continue;
+          if (p.functionCall || p.function_call) toolCalls++;
+          else if (p.functionResponse || p.function_response) toolResults++;
+        }
+      }
+    }
+  }
+  return { messages: rows.length, toolCalls, toolResults, inputPrune: 0 };
+}
 const ANCHOR = 48;
 const NL = String.fromCharCode(10);
 const PER_ANCHOR = 4;
@@ -660,21 +700,25 @@ function imageOnlyPass(body, proto, o, guard, state) {
 
 export function onRequest(body, ctx) {
   let metricsOn = false;
+  let t0 = 0, proto = undefined;
   try {
     if (!body || !ctx) return;
     const o = ctx.options || {};
-    const proto = ctx.protocol;
+    proto = ctx.protocol;
     // Metrics gates: `metrics` turns on exact before/after wire accounting; `metricsLog` or `debug`
     // emit a single-line JSON summary. The shared snapshot is only updated when one of these is set,
     // so the default hot path records nothing.
     metricsOn = o.metrics === true || o.metricsLog === true || o.debug === true;
+    // Start of the observable span. Only read when metricsOn, so the default hot path pays nothing.
+    t0 = metricsOn ? nowMs() : 0;
     const rows = proto === "responses" ? body.input : proto === "gemini" ? body.contents
       : proto === "chat" || proto === "anthropic" ? body.messages : null;
     if (!Array.isArray(rows) || !rows.length) return;
     const last = rows[rows.length - 1];
     if (!writable(last, proto)) {
       if (metricsOn) {
-        recordMetrics({ protocol: proto, skipReason: "not_writable" });
+        recordMetrics({ protocol: proto, skipReason: "not_writable",
+          counts: structuralCounts(rows, proto), timing: { onRequestMs: nowMs() - t0 } });
         if (typeof ctx.report === "function") ctx.report("skipped", 0);
       }
       return;
@@ -692,6 +736,9 @@ export function onRequest(body, ctx) {
     const before = metricsWire(body);
     const beforeBytes = before.bytes;
     const bytesEstimated = before.estimated;
+    // Structural shape of the request as received (before any in-place rewrite), for the observability
+    // line. Counts only; never text. `inputPrune` is filled in below once that stage has run.
+    const counts = metricsOn ? structuralCounts(rows, proto) : null;
     // Default-on: this turn's tool text is deduped (content-chunks mode) and old tool results are
     // pruned unless explicitly disabled. Exact dedupe and the line delta share one switch (toolDedupe,
     // default true); lossy truncation has its own opt-in switch (truncateToolText, default off).
@@ -721,11 +768,14 @@ export function onRequest(body, ctx) {
     const pruneValue = resolveHistoryPrune(o.historyPrune);
     const pruneOn = pruneEnabled(pruneValue, proto);
     let guard = null;
+    let preparePruneMs = 0;
     if (pruneOn) {
       // preparePrune completes its reference and budget checks regardless of where a protected field
       // sits, so `guard.protected` is order-independent. Any unsafe/unknown reference or an exhausted
       // budget still throws PRUNE_PASS and passes the whole request through unchanged.
+      const p0 = metricsOn ? nowMs() : 0;
       guard = preparePrune(body, proto, pruneValue, o);
+      if (metricsOn) preparePruneMs = nowMs() - p0;
     }
     // Only a top-level breakpoint or cached content keeps the whole request as sent. Any other
     // protection handled by the preflight is narrower and leaves just the affected rows/fields verbatim.
@@ -740,7 +790,8 @@ export function onRequest(body, ctx) {
         const estimated = bytesEstimated || after.estimated;
         const saved = estimated ? 0 : Math.max(0, beforeBytes - afterBytes);
         recordMetrics({ protocol: proto, beforeBytes, afterBytes, savedBytes: saved, estimated,
-          skipReason: "protected", rewritten: imgDedupe > 0, stages: { imgDedupe } });
+          skipReason: "protected", rewritten: imgDedupe > 0, stages: { imgDedupe },
+          counts, timing: { onRequestMs: nowMs() - t0, preparePruneMs, inputPruneMs: 0 } });
         if (typeof ctx.report === "function") {
           ctx.report(imgDedupe > 0 ? "ready" : "skipped", Math.min(32768, Math.max(0, Math.round(saved))));
         }
@@ -755,7 +806,9 @@ export function onRequest(body, ctx) {
     let trimmed, request = body, pruned = [], structured = false;
     // Tool-call input pruning runs before structured/trim/planPrune so it can pin superseding
     // Read/Write evidence rows in `guard` before downstream stages consider rewriting them.
+    const ip0 = metricsOn ? nowMs() : 0;
     const inputPruned = pruneToolInputs(request, proto, o, guard);
+    const inputPruneMs = metricsOn ? nowMs() - ip0 : 0;
     // Tool-aware structured distillation runs on genuinely old history only (strictly before the
     // latest complete turn), never on the current turn or the guarded reference rows. It is a
     // separate opt-in: with `structuredTrim` absent the request path is exactly the 0.4.3 one.
@@ -895,12 +948,18 @@ export function onRequest(body, ctx) {
         structuredTrim: structured ? 1 : 0,
         inputPrune: inputPruned,
       };
+      // Structural counts (inputPrune now known) and the wall-clock spans captured above, rounded to
+      // 0.1 ms so the line stays compact.
+      counts.inputPrune = inputPruned;
+      const r1 = (x) => Math.round(x * 10) / 10;
+      const timing = { onRequestMs: r1(nowMs() - t0), preparePruneMs: r1(preparePruneMs), inputPruneMs: r1(inputPruneMs) };
       recordMetrics({ protocol: proto, beforeBytes, afterBytes, savedBytes: saved, rewritten: written,
-        skipReason, stages, estimated });
+        skipReason, stages, estimated, counts, timing });
       if (o.metricsLog === true || o.debug === true) {
-        // 单行 JSON 摘要：仅协议、字节量、阶段计数与跳过原因，绝不含用户文本或密钥。
+        // 单行 JSON 摘要：仅协议、字节量或估计值、消息/工具调用/结果计数、preparePrune/inputPrune/整体
+        // onRequest 耗时、阶段计数与跳过原因；绝不含用户文本、工具参数/结果或密钥。
         console.log("squeeze: metrics " + JSON.stringify({ protocol: proto, beforeBytes, afterBytes, savedBytes: saved,
-          stages, skipReason, ...(estimated ? { estimated: true } : {}) }));
+          stages, counts, timing, skipReason, ...(estimated ? { estimated: true } : {}) }));
       }
       if (typeof ctx.report === "function") {
         ctx.report(saved > 0 ? "ready" : "skipped", Math.min(32768, Math.max(0, Math.round(saved))));
@@ -911,12 +970,15 @@ export function onRequest(body, ctx) {
     console.log("squeeze: " + (e && e.message ? e.message : String(e)));
     if (metricsOn) {
       const reason = e && e.code === PRUNE_PASS ? "prune_pass" : "error";
-      recordMetrics({ protocol: ctx && ctx.protocol, skipReason: reason });
+      const timing = proto ? { onRequestMs: nowMs() - t0 } : undefined;
+      recordMetrics({ protocol: proto, skipReason: reason, ...(timing ? { timing } : {}) });
       // Also emit the single-line summary for a pass-through so the reason is visible without a
-      // snapshot scrape. It carries only protocol + skipReason — never any user text or secret.
+      // snapshot scrape. It carries only protocol + skipReason (+ whole-request timing) — never any
+      // user text, tool argument, tool result or secret.
       const co = ctx && ctx.options;
       if (co && (co.metricsLog === true || co.debug === true)) {
-        console.log("squeeze: metrics " + JSON.stringify({ protocol: ctx && ctx.protocol, skipReason: reason }));
+        console.log("squeeze: metrics " + JSON.stringify({ protocol: proto, skipReason: reason,
+          ...(timing ? { timing } : {}) }));
       }
       if (typeof ctx.report === "function") ctx.report("skipped", 0);
     }
