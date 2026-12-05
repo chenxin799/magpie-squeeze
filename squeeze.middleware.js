@@ -725,7 +725,7 @@ export function onRequest(body, ctx) {
       // preparePrune completes its reference and budget checks regardless of where a protected field
       // sits, so `guard.protected` is order-independent. Any unsafe/unknown reference or an exhausted
       // budget still throws PRUNE_PASS and passes the whole request through unchanged.
-      guard = preparePrune(body, proto, pruneValue);
+      guard = preparePrune(body, proto, pruneValue, o);
     }
     // Only a top-level breakpoint or cached content keeps the whole request as sent. Any other
     // protection handled by the preflight is narrower and leaves just the affected rows/fields verbatim.
@@ -860,6 +860,7 @@ export function onRequest(body, ctx) {
       + " snapshotFold=" + folded + " structured=" + (structured ? 1 : 0) + " inputPrune=" + inputPruned
       + " historyPrune=" + pruned.length
       + " rows=" + workRows.length + " protectedThrough=" + (guard ? guard.protectedThroughRow : -1)
+      + " tailBypass=" + (guard && guard.tailBypassed ? 1 : 0)
       + " hasRef=" + (guard && guard.hasReference ? 1 : 0));
     if (o.debug && opts.chunks) console.log("squeeze: chunks " + JSON.stringify({ ...opts.chunks.used,
       stopped: opts.chunks.stopped, accepted: opts.chunks.accepted, builtFields: opts.chunks.builtFields }));

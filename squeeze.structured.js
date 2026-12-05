@@ -565,8 +565,9 @@ function rowProtected(row) {
 
 // A request with an explicit cache breakpoint anywhere in its prefix is left alone: rewriting
 // history would change what that breakpoint marks as cached.
-function explicitCache(body, rows) {
+function explicitCache(body, rows, guard) {
   if (record(body) && body.cache_control != null) return true;
+  if (guard) return false;
   for (const group of [body && body.system, body && body.tools]) {
     if (Array.isArray(group) && group.some((b) => b && b.cache_control != null)) return true;
   }
@@ -641,21 +642,20 @@ export function structuredTrimHistory(body, proto, options, guard) {
   if (!record(options) || options.structuredTrim !== true) return undefined;
   const rows = rowsOf(body, proto);
   if (!rows || rows.length < 2) return undefined;
-  if (explicitCache(body, rows)) return undefined;
+  if (guard && guard.protected) return undefined;
+  if (explicitCache(body, rows, guard)) return undefined;
   if (turnStart(rows, proto) === 0) return undefined; // no completed history
   // Eligible rows are strictly before the latest complete historical turn, and anything a live
   // in-request reference or an explicit protected prefix still needs is frozen too (fail-closed).
   const latest = latestCompleteTurnStart(rows, proto);
   if (latest < 0) return undefined;
   const protectedThrough = guard && Number.isSafeInteger(guard.protectedThroughRow) ? guard.protectedThroughRow : -1;
-  const limit = Math.min(latest, protectedThrough >= 0 ? protectedThrough - 1 : latest);
-  if (limit <= 0) return undefined;
   const names = toolNames(rows, proto);
 
   const out = rows.slice();
   let changed = false;
-  for (let i = 0; i < rows.length; i++) {
-    if (i >= limit) break;
+  for (let i = 0; i < latest; i++) {
+    if (i <= protectedThrough) continue;
     const item = rows[i];
     const name = names.get(i);
     if (name === undefined) continue;

@@ -96,6 +96,8 @@ function checkReferences(body, rows, proto, spend, budget) {
   // still complete regardless of where a protected field sits in key order.
   let wholeProtected = false;
   let protectedThroughRow = -1;
+  const cacheRows = new Set();
+  let msgChars = 0;
   const finalRow = rows.length - 1;
   let referenceFinalRow = false, referenceForward = false;
   function source(row, ordinal) {
@@ -218,7 +220,10 @@ function checkReferences(body, rows, proto, spend, budget) {
   function classify(value, row, isBody) {
     if (!record(value)) return;
     if (cachedContentFields(value) || (isBody && cacheFields(value))) wholeProtected = true;
-    if (cacheFields(value) && row >= 0 && row > protectedThroughRow) protectedThroughRow = row;
+    if (cacheFields(value) && row >= 0) {
+      cacheRows.add(row);
+      if (row > protectedThroughRow) protectedThroughRow = row;
+    }
     if (signedFields(value)) protectedObjs.add(value);
   }
   // Tool arguments are often JSON *strings*; a reference inside them is escaped (e.g. `\uXXXX`).
@@ -252,7 +257,11 @@ function checkReferences(body, rows, proto, spend, budget) {
   function walk(value, row, depth, obj, key, isBody) {
     spend(1);
     if (--nodes < 0 || depth > 48) stop();
-    if (typeof value === "string") { scanMaybeJson(value, row, obj, key); return; }
+    if (typeof value === "string") {
+      if (row >= 0) msgChars += value.length;
+      scanMaybeJson(value, row, obj, key);
+      return;
+    }
     if (!value || typeof value !== "object") return;
     if (Array.isArray(value)) {
       if (value.length > nodes) stop();
@@ -272,10 +281,51 @@ function checkReferences(body, rows, proto, spend, budget) {
   }
   walk(body, -1, 0, null, null, true);
   return { pinnedRows, textSourceRows, imagePins, pinnedFields, protectedObjs, hasReference,
-    protected: wholeProtected, protectedThroughRow, referenceFinalRow, referenceForward };
+    protected: wholeProtected, protectedThroughRow, cacheRows, msgChars,
+    referenceFinalRow, referenceForward };
 }
 
-export function preparePrune(body, proto, raw) {
+function resolveTailMode(raw, hostOpts) {
+  const v = record(raw) && raw.tailCacheControl !== undefined ? raw.tailCacheControl
+    : record(hostOpts) ? hostOpts.tailCacheControl : undefined;
+  if (v === false || v === "strict" || v === "protect" || v === "off") return "strict";
+  if (v === "bypass" || v === "ignore" || v === "always") return "bypass";
+  return "watermark";
+}
+
+// Find the penultimate model-turn start so rolling tail breakpoints on the active tail
+// (current turn + latest complete historical turn) can be distinguished from earlier pinned prefixes.
+function tailModelCutoff(rows, proto, spend) {
+  let lastModel = -1, prevModel = -1, lastSeq = -2, lastResponseCall = false;
+  for (let i = 0; i < rows.length; i++) {
+    spend(1);
+    const item = rows[i];
+    if (!record(item)) { lastSeq = -2; continue; }
+    let isModel = false, responseCall = false;
+    if (proto === "responses") {
+      if (item.type === "function_call" || item.type === "custom_tool_call") {
+        isModel = true; responseCall = true;
+      } else if ((!item.type || item.type === "message") && item.role === "assistant") {
+        isModel = true;
+      }
+    } else if (proto === "gemini") {
+      isModel = item.role === "model";
+    } else {
+      isModel = item.role === "assistant";
+    }
+    if (!isModel) { lastSeq = -2; lastResponseCall = false; continue; }
+    if (i === lastSeq + 1 && (!responseCall || lastResponseCall)) {
+      lastSeq = i; lastResponseCall = responseCall;
+      continue;
+    }
+    lastSeq = i; lastResponseCall = responseCall;
+    prevModel = lastModel;
+    lastModel = i;
+  }
+  return prevModel >= 0 ? prevModel : lastModel;
+}
+
+export function preparePrune(body, proto, raw, hostOpts) {
   if (!pruneEnabled(raw, proto)) return null;
   const rows = rowsOf(body, proto);
   if (!Array.isArray(rows)) stop();
@@ -291,7 +341,26 @@ export function preparePrune(body, proto, raw) {
   const wantBatch = record(raw) && Number.isSafeInteger(raw.batchBytes) && raw.batchBytes > 0;
   const batchBytes = cacheAlign && (wantBatch || target > 0)
     ? integer(raw.batchBytes, Math.max(1, trigger - target), 1, MAX_BYTES) : 0;
-  return { ...checkReferences(body, rows, proto, spend, budget), rows, spend, budget, trigger, target,
+  const ref = checkReferences(body, rows, proto, spend, budget);
+  const tailMode = resolveTailMode(raw, hostOpts);
+  const rawWatermark = record(raw) && raw.tailWatermarkBytes !== undefined ? raw.tailWatermarkBytes
+    : record(hostOpts) ? hostOpts.tailWatermarkBytes : undefined;
+  const tailTrigger = integer(rawWatermark, trigger, 1024, MAX_BYTES);
+  const finalRow = rows.length - 1;
+  let protectedThroughRow = ref.protectedThroughRow;
+  let tailBypassed = false;
+  if (!ref.protected && finalRow >= 0 && ref.cacheRows.has(finalRow)
+    && (tailMode === "bypass" || (tailMode === "watermark" && ref.msgChars >= tailTrigger))) {
+    const cutoff = tailModelCutoff(rows, proto, spend);
+    let mid = -1;
+    for (const r of ref.cacheRows) {
+      const rolling = cutoff >= 0 ? r > cutoff : r === finalRow;
+      if (!rolling && r > mid) mid = r;
+    }
+    protectedThroughRow = mid;
+    tailBypassed = mid < ref.protectedThroughRow;
+  }
+  return { ...ref, protectedThroughRow, tailBypassed, rows, spend, budget, trigger, target,
     batchBytes, min: integer(raw.minFieldBytes, 4096, 256, 1024 * 1024) };
 }
 

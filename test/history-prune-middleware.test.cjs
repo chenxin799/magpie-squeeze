@@ -245,3 +245,89 @@ test("cache-aligned batches hold the pruned prefix byte-identical across appende
       `turn with ${turns} turns: the settled batch stays byte-identical`);
   }
 });
+
+// ---------------------------------------------------------------------------
+// Rolling tail cache_control + high-watermark (0.5.0).
+// ---------------------------------------------------------------------------
+
+test("rolling tail cache_control keeps small requests untouched below watermark, then compacts in batches above it", () => {
+  const options = {
+    historyPrune: { triggerBytes: 25000, targetBytes: 12000, minFieldBytes: 256 },
+    cacheControl: "off",
+    toolDedupe: false,
+  };
+  // 2 historical turns (~8.4 KB total): below triggerBytes (25 KB) -> rolling tail cache_control protects whole request.
+  const small = ladder(2);
+  small.messages[small.messages.length - 1].content[0].cache_control = { type: "ephemeral" };
+  const smallSnap = wire(small);
+  onRequest(small, { protocol: "anthropic", options });
+  assert.equal(wire(small), smallSnap, "below watermark: rolling tail cache_control stays untouched");
+
+  // 8 historical turns (~33 KB total): above triggerBytes -> rolling tail peels off and cache-aligned batches hold across appended turns.
+  const mkRolling = (turns, twoBreakpoints = false) => {
+    const b = ladder(turns);
+    const n = b.messages.length;
+    b.messages[n - 1].content[0].cache_control = { type: "ephemeral" };
+    if (twoBreakpoints) b.messages[n - 3].content[0].cache_control = { type: "ephemeral" };
+    return b;
+  };
+  for (const two of [false, true]) {
+    const first = mkRolling(8, two);
+    onRequest(first, { protocol: "anthropic", options });
+    const rows = prunedRows(first);
+    assert.ok(rows.length > 0, `two=${two}: rolling tail bypassed above watermark`);
+    assert.deepEqual(first.messages[first.messages.length - 1].content[0].cache_control, { type: "ephemeral" },
+      "tail cache_control block itself is preserved");
+    const prefixEnd = rows[rows.length - 1] + 1;
+    const prefix = JSON.stringify(first.messages.slice(0, prefixEnd));
+    for (const turns of [9, 10]) {
+      const next = mkRolling(turns, two);
+      onRequest(next, { protocol: "anthropic", options });
+      assert.equal(JSON.stringify(next.messages.slice(0, prefixEnd)), prefix,
+        `two=${two}, turns=${turns}: settled pruned prefix stays byte-identical`);
+    }
+  }
+});
+
+test("rolling tail bypass keeps earlier explicit mid-history breakpoints protected and obeys tailCacheControl modes", () => {
+  const mk = () => {
+    const b = ladder(6);
+    b.messages[b.messages.length - 1].content[0].cache_control = { type: "ephemeral" };
+    return b;
+  };
+  // Explicit breakpoint on row 2 + rolling tail on last row: row 2 stays protected, later rows prune.
+  const hybrid = mk();
+  hybrid.messages[2].content[0].cache_control = { type: "ephemeral" };
+  const midPrefix = wire(hybrid.messages.slice(0, 3));
+  onRequest(hybrid, { protocol: "anthropic",
+    options: { historyPrune: { triggerBytes: 12000, targetBytes: 6000, minFieldBytes: 256 }, toolDedupe: false } });
+  assert.equal(wire(hybrid.messages.slice(0, 3)), midPrefix, "explicit mid-history breakpoint still keeps 0..2 byte-identical");
+  assert.ok(marks(hybrid) > 0, "rows after the mid-history breakpoint still prune");
+
+  // tailCacheControl: "strict" restores strict 0..finalRow protection even above watermark.
+  const strict = mk();
+  const strictSnap = wire(strict);
+  onRequest(strict, { protocol: "anthropic",
+    options: { tailCacheControl: "strict", historyPrune: { triggerBytes: 12000, targetBytes: 6000, minFieldBytes: 256 }, toolDedupe: false } });
+  assert.equal(wire(strict), strictSnap, "strict mode locks 0..finalRow");
+
+  // tailCacheControl: "bypass" peels rolling tail even below triggerBytes (e.g. for snapshotFold).
+  const readOut = "const a = 1;\n".repeat(80);
+  const foldBelow = {
+    messages: [
+      { role: "user", content: "go" },
+      { role: "assistant", content: [{ type: "tool_use", id: "r1", name: "Read", input: { file_path: "/src/a.js" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "r1", is_error: false, content: readOut }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "r2", name: "Read", input: { file_path: "/src/a.js" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "r2", is_error: false, content: readOut }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "cur", name: "bash", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "cur", content: "ok", cache_control: { type: "ephemeral" } }] },
+    ],
+  };
+  const foldDefault = clone(foldBelow);
+  onRequest(foldDefault, { protocol: "anthropic", options: { historyPrune: { triggerBytes: 200000 } } });
+  assert.equal(foldDefault.messages[2].content[0].content, readOut, "watermark default: small snapshot stays untouched under rolling tail");
+
+  onRequest(foldBelow, { protocol: "anthropic", options: { tailCacheControl: "bypass", historyPrune: { triggerBytes: 200000 } } });
+  assert.match(foldBelow.messages[2].content[0].content, /^\[stale snapshot: /, "bypass mode folds below triggerBytes");
+});
