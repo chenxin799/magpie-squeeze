@@ -599,6 +599,10 @@ test("scan budget is spent oldest-first: a replaced image never reverts as turns
     prevHistory = { rows: body.messages.length - 1, bytes: history };
     prevReplaced = replaced;
   }
+  assert.ok(prevReplaced.has(10) && prevReplaced.has(11) && prevReplaced.has(12),
+    "the oldest turn's images stay omitted through turn 10");
+});
+
 test("oldest-first keeps the per-request scanMax cap: a tiny budget still bounds the pass", () => {
   // Each image is 8000 base64 chars, so scanMax=10000 can touch exactly one payload before the walk's
   // `chars > 0` guard stops it — proving the pass stays a bounded one-shot scan, not an unbounded sweep.
