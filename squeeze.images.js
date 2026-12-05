@@ -408,7 +408,14 @@ export function replaceHistoryImages(body, protocol, options, guard, state) {
   const { end, pinned } = policy;
   const budget = { nodes: MAX_NODES, chars };
   let count = 0;
-  for (let i = end - 1; i >= 0 && budget.nodes > 0 && budget.chars > 0; i--) {
+  // Scan oldest-first. A stateless client re-sends its whole transcript each turn, and `scanMax` is a
+  // single per-request char budget shared with the walk below. Walking newest-first spent that budget
+  // on the freshest history rows, so as turns appended the rows an earlier request had already
+  // replaced fell outside the scan and reverted to their originals — the marker count plateaued while
+  // the request body grew back. Oldest-first always charges the same oldest rows first, so a row that
+  // was replaced stays replaced (the marker prefix only grows), and the one-shot per-request cap is
+  // still enforced and never loosened.
+  for (let i = 0; i < end && budget.nodes > 0 && budget.chars > 0; i++) {
     budget.nodes--;
     // A row inside the cached prefix must stay byte-identical.
     if (guard && i <= guard.protectedThroughRow) continue;

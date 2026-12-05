@@ -386,6 +386,7 @@ test("scan and traversal budgets bound pruning", () => {
 });
 
 // ---------------------------------------------------------------------------
+<<<<<<< HEAD
 // One request, one image transaction. The history pass certifies the request with a bounded node
 // budget (MAX_NODES = 4096). A transcript with more content blocks than that used to make the history
 // pass return 0 silently, while the middleware still ran the current row's duplicate-image pass — so
@@ -513,4 +514,109 @@ test("a downstream traversal budget still bounds the pass without a request-wide
   const full = {};
   assert.equal(replaceHistoryImages(ample, "gemini", KEEP_ONE, undefined, full), 1);
   assert.equal(full.failed, undefined);
+=======
+// The scan budget must be spent oldest-first so a stateless client that re-sends
+// its whole transcript cannot make a previously replaced image revert. Before the
+// fix `scanMax` was one per-request char budget spent newest-first, so every newly
+// appended turn pushed the budget onto fresher rows: images replaced at turn t
+// came back as originals at turn t+1, the marker count plateaued, and the request
+// body grew back. `scanMax` stays a hard per-request cap; only the spend order
+// changed (oldest-first), which always covers the same oldest prefix of rows.
+// ---------------------------------------------------------------------------
+
+// One distinct, comfortably-replaceable payload per seed (well over the marker size, so
+// savesWireBytes always accepts the placeholder). The seed rides along inside the bytes, so a body
+// that reverted a marker back to its original data is caught exactly.
+const bigImages = new Map();
+const seedImage = (seed) => {
+  if (!bigImages.has(seed)) bigImages.set(seed, Buffer.alloc(6000, seed & 0xff).toString("base64"));
+  return { type: "image", source: { type: "base64", media_type: "image/png", data: bigImages.get(seed) } };
+};
+const imageSeed = new Map(); // data -> seed, for reverse lookup
+const imgBlock = (seed) => {
+  const block = seedImage(seed);
+  imageSeed.set(block.source.data, seed);
+  return block;
+};
+const textBlock = (s) => ({ type: "text", text: s });
+// A stateless turn `t`: history turns 1..t-1 (2 rows each) then the current user row. History seeds
+// are `k*10+j` for k<t; the current row's images (`t*10+j`) are always retained and never omitted.
+function statelessTurn(t, perTurn) {
+  const messages = [];
+  for (let k = 1; k < t; k++) {
+    const content = [textBlock("turn " + k + " " + "z".repeat(200))];
+    for (let j = 0; j < perTurn; j++) content.push(imgBlock(k * 10 + j));
+    messages.push({ role: "user", content });
+    messages.push({ role: "assistant", content: "ok" });
+  }
+  const content = [textBlock("turn " + t + " " + "z".repeat(200))];
+  for (let j = 0; j < perTurn; j++) content.push(imgBlock(t * 10 + j));
+  messages.push({ role: "user", content });
+  return { messages };
+}
+// Seeds of image blocks still present anywhere (i.e. NOT replaced) after a pass.
+function originalSeeds(body) {
+  const set = new Set();
+  for (const row of body.messages) {
+    const parts = Array.isArray(row.content) ? row.content : [];
+    for (const b of parts) {
+      if (b && b.type === "image" && b.source && imageSeed.has(b.source.data)) set.add(imageSeed.get(b.source.data));
+    }
+  }
+  return set;
+}
+const historySeeds = (t, perTurn) => {
+  const out = [];
+  for (let k = 1; k < t; k++) for (let j = 0; j < perTurn; j++) out.push(k * 10 + j); // current turn excluded
+  return out;
+};
+
+test("scan budget is spent oldest-first: a replaced image never reverts as turns append", () => {
+  const PER = 3;
+  // Each image is 6000 seed bytes -> 8000 base64 chars, and walk() charges that full length. scanMax of
+  // 32000 therefore covers only four payloads per request — the same "budget binds a few rows in" shape
+  // as the shipped 8 MiB default against ~1 MiB images, without building multi-megabyte fixtures.
+  const SCAN = 32000;
+  let prevReplaced = new Set();
+  let prevHistory = null;
+  for (let t = 2; t <= 10; t++) {
+    const body = statelessTurn(t, PER);
+    replaceHistoryImages(body, "anthropic", { historyImageKeepTurns: 1, scanMax: SCAN });
+    const original = originalSeeds(body);
+    const replaced = new Set(historySeeds(t, PER).filter((s) => !original.has(s)));
+    // Monotonic: everything replaced on an earlier turn is still replaced this turn — no reversal.
+    for (const s of prevReplaced) {
+      assert.ok(replaced.has(s), `turn ${t}: previously omitted seed ${s} reverted to an original image`);
+    }
+    // Prefix-cache stability: the history shared with the previous turn (every row before the current
+    // one) is byte-identical, so an upstream prompt cache still hits. Newest-first spent the budget on
+    // different recent rows each turn, so an earlier placeholder would reappear as an original here and
+    // the shared prefix would diverge.
+    const history = JSON.stringify(body.messages.slice(0, -1));
+    if (prevHistory !== null) {
+      // The previous turn's history is a strict prefix of this turn's; it must be byte-identical.
+      assert.equal(JSON.stringify(body.messages.slice(0, prevHistory.rows)),
+        prevHistory.bytes, `turn ${t}: shared history prefix is byte-identical`);
+    }
+    prevHistory = { rows: body.messages.length - 1, bytes: history };
+    prevReplaced = replaced;
+  }
+  // The oldest replaced rows are the ones that must never come back; by turn 10 the oldest turn's
+  // images (10,11,12) have been omitted at every turn since they first qualified.
+  assert.ok(prevReplaced.has(10) && prevReplaced.has(11) && prevReplaced.has(12),
+    "the oldest turn's images stay omitted through turn 10");
+});
+
+test("oldest-first keeps the per-request scanMax cap: a tiny budget still bounds the pass", () => {
+  // Each image is 8000 base64 chars, so scanMax=10000 can touch exactly one payload before the walk's
+  // `chars > 0` guard stops it — proving the pass stays a bounded one-shot scan, not an unbounded sweep.
+  const PER = 3;
+  const body = statelessTurn(9, PER);
+  const history = historySeeds(9, PER);
+  replaceHistoryImages(body, "anthropic", { historyImageKeepTurns: 1, scanMax: 10000 });
+  const original = originalSeeds(body);
+  const replaced = history.filter((s) => !original.has(s)).length;
+  assert.equal(replaced, 1,
+    `scanMax=10000 touches exactly one 8000-char payload, got ${replaced} of ${history.length}`);
+>>>>>>> 12a6435 (fix(0.5.0): spend history-image scan budget oldest-first to stop image rebound)
 });
