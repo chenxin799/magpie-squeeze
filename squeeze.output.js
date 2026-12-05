@@ -884,7 +884,12 @@ function resolveCommand(rest) {
   const cmd = rest[0];
   const args = rest.slice(1);
   if (looksLikeNodeTest(cmd, args) && !args.some((a) => a.startsWith("--test-reporter"))) {
-    args.push("--test-reporter=tap");
+    // Insert the reporter next to the `--test` flag rather than appending it. Node stops parsing
+    // options at the first positional argument, so a trailing `--test-reporter=tap` (e.g.
+    // `node --test file.test.mjs --test-reporter=tap`) is read as an extra test file and the run
+    // aborts with "Could not find '.../--test-reporter=tap'" without any TAP to summarize.
+    const at = args.findIndex((a) => a === "--test" || a.startsWith("--test-"));
+    args.splice(at + 1, 0, "--test-reporter=tap");
   }
   return { cmd, args, injected: false, label: [cmd, ...args] };
 }

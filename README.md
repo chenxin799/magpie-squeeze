@@ -8,7 +8,7 @@
 
 **A context-slimming plugin for the Magpie gateway.**<br>
 Images are truly decoded and re-encoded with `sharp` before they go upstream, and duplicate images in a turn become placeholders;<br>
-tool text is deduplicated by content and old tool results are pruned to a budget — so context grows slower and uploads shrink.
+tool text is deduplicated by content, stale same-target snapshots and old tool results are folded or pruned, and bloated historical write/edit arguments are replaced — so context grows slower and uploads shrink.
 
 [![npm](https://img.shields.io/npm/v/magpie-squeeze?color=111111&logo=npm&logoColor=white)](https://www.npmjs.com/package/magpie-squeeze)
 [![downloads](https://img.shields.io/npm/dm/magpie-squeeze?color=111111)](https://www.npmjs.com/package/magpie-squeeze)
@@ -16,9 +16,9 @@ tool text is deduplicated by content and old tool results are pruned to a budget
 [![license](https://img.shields.io/badge/license-MIT-111111)](LICENSE)
 [![platform](https://img.shields.io/badge/Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-x64-4F46E5)](#)
 
-**[Quick start](#-quick-start)** &nbsp;·&nbsp; **[Is it for you](#-is-squeeze-for-you)** &nbsp;·&nbsp; **[How it works](#-how-it-works)** &nbsp;·&nbsp; **[Options](#options)** &nbsp;·&nbsp; **[Protocols](#supported-protocols)** &nbsp;·&nbsp; **[Changelog](#040-preview-not-yet-on-npm)**
+**[Quick start](#-quick-start)** &nbsp;·&nbsp; **[Is it for you](#-is-squeeze-for-you)** &nbsp;·&nbsp; **[How it works](#-how-it-works)** &nbsp;·&nbsp; **[Options](#options)** &nbsp;·&nbsp; **[Protocols](#supported-protocols)** &nbsp;·&nbsp; **[Changelog](#050)**
 
-> **⚠️ Honest note — read this first.** By default this plugin **rewrites tool output**: this turn's tool-result dedupe (`toolDedupe`) and old tool-result pruning (`historyPrune`) are **on**, and duplicate images are **replaced by placeholders**. Rewriting changes the bytes sent upstream, so when the client resends its history on the next turn the prompt-prefix cache usually misses from the rewritten point onward — you save bytes on this request but can lose next-turn cache reuse. That is a per-request data reduction, **not a guaranteed lower bill**; check the provider's own `usage`. Pruning old results is **lossy**: an old successful tool result becomes a one-line marker and the model no longer sees its original text. To opt out, use `{"toolDedupe":false,"historyPrune":false}` (and `{"imageDedupe":false}` for images).
+> **⚠️ Honest note — read this first.** By default this plugin **rewrites tool output**: this turn's tool-result dedupe (`toolDedupe`), old tool-result pruning (`historyPrune`, now in cache-aligned batches), stale same-target snapshot folding (`snapshotFold`) and historical write/edit argument pruning (`inputPrune`) are **on**, and duplicate images are **replaced by placeholders**. Rewriting changes the bytes sent upstream, so when the client resends its history on the next turn the prompt-prefix cache usually misses from the rewritten point onward — you save bytes on this request but can lose next-turn cache reuse. That is a per-request data reduction, **not a guaranteed lower bill**; check the provider's own `usage`. Pruning old results is **lossy**: an old successful tool result becomes a one-line marker and the model no longer sees its original text. To opt out, use `{"toolDedupe":false,"historyPrune":false,"inputPrune":false,"snapshotFold":false}` (and `{"imageDedupe":false}` for images).
 
 </div>
 
@@ -30,16 +30,17 @@ An agent turn makes dozens of tool calls, and every turn the client resends the 
 
 - **✅ Shrinks images by default.** Oversized uploads are truly decoded and re-encoded with `sharp`; low-density PNG screenshots go through a full-resolution lossless path; exact duplicate images in a turn become placeholders that point at the original — the price is that this turn's images can shift the next turn's cached prefix.
 - **✅ Deduplicates tool text by default (rewrites this turn).** Lines repeated from history and whole blocks shifted out of place are found by content-defined chunking and dropped this turn (`toolDedupe`, `content-chunks` mode). Because the bytes change, the next turn's prefix cache may no longer match from the rewritten message onward.
-- **✅ Prunes old tool output by default (lossy).** When old tool results pile up, the earliest results that are provably successful are replaced, in place, with a one-line marker (`historyPrune`); the model then **no longer sees the original of those old results**.
-- **🛡️ Protected requests still get safe image dedupe.** When a request carries an explicit `cache_control`, signed/redacted thinking, or encrypted fields, `historyPrune` will not rewrite the protected history; in that case only exact duplicate images in the **current** message are omitted, and the protected blocks, cache breakpoints and tool text stay byte-for-byte unchanged.
-- **⛔ Leaves alone what you didn't ask for.** Lossy truncation (`truncateToolText`) is off; history images are not dropped (`historyImageKeepTurns: 0`); `cacheControl` is `off`, so it never touches the client's existing cache boundaries.
-- **↩️ One-line byte-for-byte rollback.** `{"toolDedupe":false,"historyPrune":false}` (add `"imageDedupe":false` for images too).
+- **✅ Folds stale snapshots and prunes old tool output by default (lossy).** When the same file is read (or the same read-only command run) again, older copies are replaced by a line naming the newer one (`snapshotFold`); when old tool results pile up, the earliest results that are provably successful are replaced, in place, with a one-line marker (`historyPrune`) — now in cache-aligned batches, so a settled pruned prefix stays byte-identical while turns are appended. The model then **no longer sees the original of those old results**.
+- **✅ Replaces bloated historical write/edit arguments by default (lossy).** A historical `Write`/`Edit` payload that has since been superseded by a full read or full rewrite of the same path, and the arguments of a failed call that is several turns old, become a one-line marker (`inputPrune`) while the tool results themselves stay verbatim.
+- **🛡️ A cache breakpoint now protects only what it covers.** A `cache_control` on a message row keeps that row and its whole `0..K` prefix byte-identical and leaves later rows eligible; a `cache_control` on `system`/`tools` protects nothing (those are never rewritten); a signed/thinking block pins only its own carrier. Only a **top-level** `body.cache_control` or cached content still passes the whole request through unchanged, and there only duplicate images in the **current** message are omitted.
+- **⛔ Leaves alone what you didn't ask for.** Lossy truncation (`truncateToolText`) is off; history images are not dropped (`historyImageKeepTurns: 0`); `cacheControl` is `off`, so it never touches the client's existing cache boundaries; tool-aware structured distillation (`structuredTrim`) is off.
+- **↩️ One-line byte-for-byte rollback.** `{"toolDedupe":false,"historyPrune":false}` (add `"inputPrune":false,"snapshotFold":false` and `"imageDedupe":false` for a complete passthrough).
 
-If all you want is "send fewer bytes without the model seeing less", leave text rewriting off (`toolDedupe:false`, `historyPrune:false`) and keep only the image part. If you need old tool results to remain reconstructable, do not rely on `historyPrune`; keep the originals client-side.
+If all you want is "send fewer bytes without the model seeing less", leave text rewriting off (`toolDedupe:false`, `historyPrune:false`) and keep only the image part. If you need old tool results to remain reconstructable, do not rely on `historyPrune`/`inputPrune`; keep the originals client-side.
 
 ## 🧩 How it works
 
-> Two-line summary, in order of what matters: **(1) tool output is rewritten by default** — this turn's dedupe and old-result pruning are on, old successful results become a one-line marker the model can no longer read, and the rewritten bytes usually miss the next turn's prompt-prefix cache (smaller request, not a guaranteed lower bill). **(2) safe image handling stays** — images are re-encoded and duplicate images in a turn become placeholders, and protected requests still get current-message-only duplicate-image omission without touching their protected prefix. Roll back text with `{"toolDedupe":false,"historyPrune":false}`, or add `{"imageDedupe":false}` for images.
+> Two-line summary, in order of what matters: **(1) tool output is rewritten by default** — this turn's dedupe, stale-snapshot folding, old-result pruning and historical write/edit argument pruning are on, old successful results become a one-line marker the model can no longer read, and the rewritten bytes usually miss the next turn's prompt-prefix cache (smaller request, not a guaranteed lower bill). **(2) safe image handling stays** — images are re-encoded and duplicate images in a turn become placeholders, while a cache breakpoint now protects exactly the prefix it covers rather than disabling compression for the whole request. Roll back text with `{"toolDedupe":false,"historyPrune":false}`, or add `{"inputPrune":false,"snapshotFold":false,"imageDedupe":false}` for a complete passthrough.
 
 ```
 Client  ──►  Magpie gateway  ──►  Provider
@@ -48,6 +49,8 @@ Client  ──►  Magpie gateway  ──►  Provider
                  │    · re-encode when large; screenshots stay lossless
                  ├─ sync middleware (moejs, no I/O)
                  │    · duplicate images this turn → placeholders
+                 │    · snapshotFold → stale same-target copies
+                 │    · inputPrune → superseded / failed call arguments
                  │    · tool text: chunk dedupe / prune old results to budget
                  └─ acts only where it is provably safe; everything else is left byte-for-byte
 ```
@@ -76,7 +79,7 @@ See [Installation](#installation) for details and [Options](#options) for every 
 
 ## This turn's text rewriting, history and cache
 
-**All on by default** (0.4.0 default-on): this turn's tool-result dedupe (`toolDedupe`, default `true`), history tool-result pruning (`historyPrune`, default `true`), plus image re-encoding and duplicate-image omission (`imageDedupe` default `true`). Lossy truncation (`truncateToolText`) is off by default. `historyImageKeepTurns` defaults to `0`, so history images are never dropped by default.
+**All on by default** (0.4.0 default-on, extended in 0.5.0): this turn's tool-result dedupe (`toolDedupe`, default `true`), history tool-result pruning (`historyPrune`, default `true`), stale same-target snapshot folding (`snapshotFold`, default `true`), historical tool-call input pruning (`inputPrune`, default `true`), plus image re-encoding and duplicate-image omission (`imageDedupe` default `true`). Lossy truncation (`truncateToolText`) and tool-aware structured distillation (`structuredTrim`) are off by default. `historyImageKeepTurns` defaults to `0`, so history images are never dropped by default.
 
 > **How options take effect (important):** Magpie hands the middleware the **options actually submitted** via `ctx.options`; the manifest's `magpie.options` is only a suggested default shown at install time and is **not** injected into the middleware when nothing was submitted. So this plugin's "on by default" is implemented **in the middleware code**: an **absent** option counts as on, and only an **explicit `false`** turns it off. Defaults therefore hold whether or not the user ever ran `magpie plugin options`; to roll back, submit the explicit off switch.
 
@@ -84,15 +87,19 @@ Switches and rollback:
 
 - `"toolDedupe": true` (**default**) — exact dedupe and full-line diff of this turn's tool text, with the mode chosen by `toolDedupeMode`, default `"content-chunks"` (chunk search that also catches out-of-place / shifted duplicate blocks); `"toolDedupeMode": "legacy"` falls back to the old exact dedupe + greedy line diff (no chunking). Identical fields become `[identical to message N text K, M chars omitted]`; similar fields are marked like `[... message N text K lines 3-5 unchanged, 2 lines omitted]` or `[leading M chars repeated from message N text K, omitted]`. Changed lines are kept verbatim and only merged into one marker when their historical positions are contiguous, so the text can be rebuilt character for character; search has its own work budget and only shorter output is accepted.
 - `"truncateToolText": true` (default `false`) — lossy truncation of this turn's oversized tool text, thresholded by `truncateToolAbove` (default 24000 UTF-16 code units) and `head`/`tail` (default 9000/3000), marked like `...[truncated N chars]...`. With `"trim":"smart"` it also keeps diagnostic lines matching error, warning, timeout, etc. Parseable JSON objects and arrays keep their structure and go through the lossless head-tail path.
-- `"historyPrune": true` (**default**) — old tool-result pruning: once the UTF-8 bytes of tool-result text in the request reach `triggerBytes` (default 200000), starting from the earliest complete historical turn it replaces provably successful old result text in place with one ASCII marker (e.g. `[history pruned: 14337 chars from tool "bash"; success: exit_code 0]`) until the total drops to `targetBytes` (default 100000). It only replaces fields, keeping message/content-block positions, array indices and tool-call pairing.
+- `"historyPrune": true` (**default**) — old tool-result pruning: once the UTF-8 bytes of tool-result text in the request reach `triggerBytes` (default 200000), starting from the earliest complete historical turn it replaces provably successful old result text in place with one ASCII marker (e.g. `[history pruned: 14337 chars from tool "bash"; success: exit_code 0]`) until the total drops to `targetBytes` (default 100000). It only replaces fields, keeping message/content-block positions, array indices and tool-call pairing. 0.5.0 adds cache-aligned batches (`cacheAlign`/`batchBytes`, see below).
+- `"snapshotFold": true` (**default**) — stale same-target snapshot folding: when the same file is read again, or the same read-only shell command is run again, an older copy becomes `[stale snapshot: 5120 chars of "src/app.js" superseded by message 7 text 1]`. Set `false` to disable. Off whenever `historyPrune` is `false`, unless `snapshotFold:true` is asked for by name.
+- `"inputPrune": true` (**default**) — historical tool-call **argument** pruning (`supersedeWrites` + `purgeErrors`): a superseded `Write`/`Edit` payload or an old failed call's arguments become `[input pruned: 4000 chars of "Write" on "a.js" superseded by message 4]` or `[input pruned: 4000 chars of failed "Bash" purged after 4 turns]`. Set `false` to disable; skipped whenever `historyPrune` is `false` unless `inputPrune:true` is asked for by name.
+- `"structuredTrim": true` (default `false`) — tool-aware structured distillation of **historical** tool results (test/command logs, search/listing output, large valid JSON). Opt-in only; `"trim":"structured"` instead applies the same engine to this turn's oversized tool text under `truncateToolText`.
 
 **Independent rollback of each** (all via an explicit off switch):
 
-- Turn everything off, byte-for-byte (compatible with 0.3.1): `magpie plugin options magpie-squeeze '{"toolDedupe":false,"historyPrune":false}'`.
+- Turn everything off, byte-for-byte (compatible with 0.3.1): `magpie plugin options magpie-squeeze '{"toolDedupe":false,"historyPrune":false}'` — this also disables `snapshotFold` and `inputPrune`, because both defer to an explicit `historyPrune:false`.
 - Only turn off this-turn dedupe (F off, history pruning still on): `{"toolDedupe":false}`.
 - Only turn off history pruning (C off, dedupe still on): `{"historyPrune":false}`.
+- Only turn off snapshot folding or input pruning, keeping the rest: `{"snapshotFold":false}` / `{"inputPrune":false}`.
 
-`truncateToolText`, `historyPrune` and `toolDedupe` are independent; turning on any one never brings another on. Smart truncation without dedupe, or dedupe without truncation, each follows its own option.
+`truncateToolText`, `historyPrune`, `snapshotFold`, `inputPrune` and `toolDedupe` are independent; turning on any one never brings another on. Smart truncation without dedupe, or dedupe without truncation, each follows its own option.
 
 The writable zone for this turn is the last user/tool message or tool-output item in the request. The plugin reads comparison evidence from earlier messages in the same request, keeping message order, tool-call IDs and signature blocks.
 
@@ -110,17 +117,79 @@ Setting `"foldBlankLines":true` inside the `historyTrim` object additionally fol
 
 **This is lossy omission and cannot be rebuilt character for character:** evidence that exists only in a pruned old successful result disappears from later requests. Replay quantifies the gap: an answer present only in the oldest successful result is visible 4/4 with pruning off and 0/4 after it triggers; the same story's failure diagnostics present elsewhere remain 8/8 visible. Keep the original client-side when you need it; do not expect to reconstruct it from the marker.
 
+### Cache-aligned batch pruning (`historyPrune.cacheAlign`, `historyPrune.batchBytes`)
+
+0.5.0 stops `historyPrune` from re-cutting the prefix on every turn. Instead of pruning greedily down to `targetBytes` each time, it commits **fixed-size watermark batches** from the oldest eligible candidates forward, and only while the request is still over `triggerBytes`. Because a batch is defined by accumulated saved bytes rather than by where the running total happens to land, the same leading candidates form the same batch — and the same markers — on every later turn until the post-batch total crosses the trigger again. The pruned prefix (`0..k`, markers included) therefore stays byte-for-byte identical across appended turns, so a prompt cache that was built on it still hits.
+
+- `cacheAlign` (default `true`) — set `false` to keep the legacy greedy pass.
+- `batchBytes` (default `triggerBytes - targetBytes`, i.e. the amount one legacy pass would have removed) — an explicit positive integer overrides the batch size. Clamped to `1`–`16 MiB`.
+- A `targetBytes` of `0` **with no explicit `batchBytes`** leaves no watermark to hold, so the legacy greedy pass is used.
+
+### Stale snapshot folding (`snapshotFold`)
+
+A long coding conversation keeps re-reading the same file or re-running the same inspection, and the older copies are stale the moment a newer successful result for the same target arrives — yet they sit below the `historyPrune` byte trigger and cost hundreds of KB. `snapshotFold` (default on) replaces an older copy in place with one ASCII line that names the newer one:
+
+```
+[stale snapshot: 5120 chars of "src/app.js" superseded by message 7 text 1]
+```
+
+It is deliberately conservative, because a wrongly folded copy is unrecoverable for the model:
+
+- Only a newer **successful** result for the same target supersedes, and the marker always names a result that survives this request (that row is pinned so trim and prune cannot delete it).
+- Reads fold only when the newer read is full-file, has the exact same range, or strictly covers the older one; different slices of one file never fold each other.
+- Shell commands fold only when the trimmed command is identical and starts with a strictly read-only prefix (`git status`, `git diff`, `git log`, `ls`, `find`, `pwd`, `cat`, `head`, `tail`, `wc`), with no redirection, pipe, sequence, substitution or known-mutating program anywhere in it.
+- Directory/search targets are keyed only on the arguments that decide which result set a call returns.
+- Error results, signed/protected fields, fields carrying a plugin marker, every row the prune preflight pinned, and everything from the current turn onward are left verbatim.
+- A field folds only when the marker is strictly shorter on the JSON wire. Fields under `minBytes` (default 512, same key as the image option) are not considered.
+
+### Historical tool-call input pruning (`inputPrune`)
+
+Coding agents put huge payloads in tool-call **arguments**, not just results: a 10–100 KB `Write` content or `Edit` block stays in history even after the tool result was compressed. `inputPrune` (default on) rewrites those argument fields in history only — never tool results, never the current turn, never the most recent complete historical turn. It covers all four protocols: Anthropic `tool_use.input`, Chat `tool_calls[].function.arguments`, Responses `function_call.arguments` / `custom_tool_call.input`, Gemini `functionCall.args`.
+
+Two strategies, both on by default:
+
+- `supersedeWrites` — a historical `Write`/`Edit`-class call on path `P` is replaced when a **later complete, successful** full-file `Read` or full-file `Write` lands on the same `P`. A ranged or failed read does not supersede. The superseding evidence rows are pinned so `historyPrune`/`historyTrim` cannot delete the very result the marker points at. Marker: `[input pruned: 4000 chars of "Write" on "a.js" superseded by message 4]`.
+- `purgeErrors` — the bulky arguments of a **failed** call are replaced only after `errorTurnDelay` model turns have passed. The error result itself stays verbatim, so the diagnostics remain visible. Marker: `[input pruned: 4000 chars of failed "Bash" purged after 4 turns]`.
+
+Object form:
+
+```bash
+magpie plugin options magpie-squeeze '{"inputPrune":{"supersedeWrites":true,"purgeErrors":true,"errorTurnDelay":4,"minBytes":1024}}'
+```
+
+- `errorTurnDelay` (default `4`, minimum `1`).
+- `minBytes` (default `1024`, minimum `128`) — the same key as the image option; fields below it are not considered.
+
+Identity and routing keys (`id`, `call_id`, `tool_use_id`, `name`, `type`, file/path keys and the range keys) are never dropped, so the call stays routable and its JSON stays parseable; a replacement is accepted only when it is strictly shorter on the JSON wire.
+
+### Tool-aware structured distillation (`structuredTrim`)
+
+**Off by default.** The other passes either dedupe repeats (lossless) or cut a fixed head and tail (lossy, structure-blind). This engine reads the shape of a tool result and keeps what a model actually needs:
+
+- **Test / command logs** — head context, every failing block with a few lines of stack or context, and the tail summary; passing runs and middle noise collapse into `...[structured trim: omitted 48 lines (1472 chars), kept 8 diagnostic blocks]...`.
+- **Search / directory listings** — hit counts capped per file and files overall, or the first and last entries of a flat list: `...[structured trim: omitted 50 entries (700 chars)]...`.
+- **Large valid JSON** — a still-valid document that keeps every top-level key and status evidence (`status`, `error`, `ok`, `exit_code`), truncating long arrays and huge leaf strings: `...[196 more items omitted]...`.
+
+Set `"structuredTrim": true` to apply it to genuinely old history (strictly before the latest complete turn); `"trim": "structured"` applies the same engine to this turn's tool text when `truncateToolText` is on and the text exceeds `truncateToolAbove`. Auxiliary keys `headLines` (default 12, or 20 for a flat list), `tailLines` (default 15, or 10), `perFile` (default 3), `maxFiles` (default 40) and `blockBudget` (default 8000) tune the cut; `minBytes` (default 4096) is the floor. A result is adopted only when it is strictly shorter on the wire, and a field carrying an existing marker is never rewritten again. The distill pass skips the current turn, the latest complete turn, guarded/pinned rows, error results and signed rows, and it is skipped entirely when the request carries an explicit `cache_control`.
+
 **Success judgement (protocol-level `completed` is not command success):** only results that are provably successful with no contradicting signals are pruned. An Anthropic `tool_result` is protocol success when `is_error` is omitted (its normal success shape) or explicitly `false`; `is_error:true` and any other value (e.g. `"false"`, `1`, `null`) are kept. A string success envelope must be a canonical, flat JSON object (may contain `stdout`/`output`/`result`/`content` text, empty `stderr`, `exit_code`/`exitCode`/`returncode` as integer 0, or `ok:true`, `success:true`, `error:false`, or `status` equal to `success`/`ok`/`passed`). Contradictory signals (e.g. `status:"failed"` with `ok:true`, `success:false` with `error:false`), unknown envelope fields, duplicate keys, non-empty `stderr`, and non-canonical JSON are all kept. Chat `role:"tool"` bare text, Responses `status:"completed"` (protocol completion), and Gemini responses with neither an `error` nor their own success evidence are conservatively kept.
 
-**Protection scope:** the current call chain (everything after the last model item, including parallel tool outputs) and the most recent complete historical turn are always kept; unpaired or gapped turns, error/unknown-status results, signature/thinking blocks, requests with an explicit `cache_control`, text carrying any marker from this plugin, and originals referenced by an existing diff marker (`message N text K`) or image location (`message N content block P`) are not pruned. An image location must resolve to a real inline image block; if a reference is unexplainable, out of range, points at a non-image, is signature-bound, or the check budget runs out, the whole request passes through unchanged (except that a *known* protection boundary — explicit `cache_control`, signed/redacted thinking, encrypted field — may still get the current-message-only duplicate-image omission described below; an unverified locator or exhausted budget never does). The check covers all text in the request that could carry a marker (including user text, tool arguments, and system or protected-field error results), and verifies `text K` by the delta of actually enumerable field indices.
+**Protection scope (0.5.0: narrowed to what the breakpoint actually covers):** the current call chain (everything after the last model item, including parallel tool outputs) and the most recent complete historical turn are always kept; unpaired or gapped turns, error/unknown-status results, signature/thinking blocks, text carrying any marker from this plugin, and originals referenced by an existing diff marker (`message N text K`) or image location (`message N content block P`) are not pruned. Protection from a client cache breakpoint is now scoped rather than request-wide:
 
-**Whole-request transaction and combined protection:** C runs a single transaction per request — "precheck (references + budget) → plan the omission → commit". Once enabled, if any reference or eligibility cannot be verified, if a protection cannot be classified, or if any stage's shared budget runs out, the whole request passes through unchanged: no partial truncation/omission/image rewrite is committed, and no new breakpoint is added (even with `cacheControl:"auto"`). The one narrow exception is a **known** protection boundary (an explicit `cache_control`, a signed/redacted thinking block, or an encrypted field): there the protected history, tool text, history images and cache breakpoints are left byte-for-byte untouched, and the only pass that resumes is exact duplicate-image omission **inside the current writable message** (and only when that message itself carries no breakpoint, signature, encrypted field or existing marker/locator). This never opens the protected lossy truncation, history-image or cache-breakpoint paths, and it never deletes text a live `text K` or image locator points at; an unclassified/unknown shape, an unsafe reference, or an exhausted scan budget still fails closed to a whole-request pass. Only the "enabled but the last item is not writable" case (e.g. assistant prefill), which shares no state, stays fully compatible. Combined with `historyTrim` and `historyImageKeepTurns`, all share the one precheck: source lines pointed at by an active `text K` reference are not truncated; an image replacement that would change the same message's `text K` indices is skipped entirely; originals pointed at by an image location (even inside tool arguments) are not replaced by a placeholder; this turn's reference carriers are kept verbatim under `truncateToolText`/`toolDedupe`. With trim alone / only the old options on, behavior is byte-for-byte identical to 0.3.1. JSON strings inside tool arguments are decoded under the shared budget before checking references (`\uXXXX` escapes are recognized too); if it cannot be verified safely, it is kept. Pruning runs after trim and before the diff index and image locations, and an automatic breakpoint is skipped after history is actually rewritten. Replay, adjacent outbound prefixes and character-for-character rebuild are in `bench-prune/` (a separate directory, not a release file).
+- A **top-level** `body.cache_control`, or cached content (`cachedContent`/`cached_content`) anywhere in the request, still passes the whole request through unchanged — that breakpoint may cover the current row too.
+- A breakpoint on a **message row** (including inside a `tool_result`) protects that row and its whole `0..K` prefix byte-for-byte; rows **after** it remain eligible for every pass (prune, trim, history images, this turn's dedupe/truncation).
+- A breakpoint on `system` or `tools` protects nothing beyond those sections themselves: neither is ever rewritten here, so it no longer disables compression for the messages.
+- A signed / `thinking` / `redacted_thinking` / `reasoning` block or an encrypted field pins only its own carrier object; Anthropic thinking blocks and Responses reasoning items are skipped cleanly rather than making the request unsupported.
 
-Setting `"historyImageKeepTurns":1` keeps images from the most recent user turn (including this one) and omits earlier inline images that can be safely replaced. A placeholder only says an attachment once existed and contains no image detail; to reason about that image again later, resend it. History images are kept when an Anthropic request already carries an explicit cache breakpoint. If this plugin rewrites history images, it also skips the automatic breakpoint for that request.
+An image location must resolve to a real inline image block; if a reference is unexplainable, out of range, points at a non-image, is signature-bound, or the check budget runs out, the whole request passes through unchanged (except that a *top-level* protection boundary — top-level `cache_control` or cached content — may still get the current-message-only duplicate-image omission described below; an unverified locator or exhausted budget never does). The check covers all text in the request that could carry a marker (including user text, tool arguments, and system or protected-field error results), and verifies `text K` by the delta of actually enumerable field indices.
+
+**Whole-request transaction and combined protection:** C runs a single transaction per request — "precheck (references + budget) → plan the omission → commit". Once enabled, if any reference or eligibility cannot be verified, if a protection cannot be classified, or if any stage's shared budget runs out, the whole request passes through unchanged: no partial truncation/omission/image rewrite is committed, and no new breakpoint is added (even with `cacheControl:"auto"`). The one narrow exception is a **top-level** protection boundary (a top-level `body.cache_control` or cached content): there the whole history, tool text, history images and cache breakpoints are left byte-for-byte untouched, and the only pass that resumes is exact duplicate-image omission **inside the current writable message** (and only when that message itself carries no breakpoint, signature, encrypted field or existing marker/locator). Row-level and signed protections are narrower still — they are honored row by row (per the scope list above) while the rest of the request still compresses. This never opens the protected lossy truncation, history-image or cache-breakpoint paths, and it never deletes text a live `text K` or image locator points at; an unclassified/unknown shape, an unsafe reference, or an exhausted scan budget still fails closed to a whole-request pass. Only the "enabled but the last item is not writable" case (e.g. assistant prefill), which shares no state, stays fully compatible. Combined with `historyTrim` and `historyImageKeepTurns`, all share the one precheck: source lines pointed at by an active `text K` reference are not truncated; an image replacement that would change the same message's `text K` indices is skipped entirely; originals pointed at by an image location (even inside tool arguments) are not replaced by a placeholder; this turn's reference carriers are kept verbatim under `truncateToolText`/`toolDedupe`. With trim alone / only the old options on, behavior is byte-for-byte identical to 0.3.1. JSON strings inside tool arguments are decoded under the shared budget before checking references (`\uXXXX` escapes are recognized too); if it cannot be verified safely, it is kept. Stage order per request is: preflight → `snapshotFold` → `inputPrune` → `structuredTrim` → `historyTrim` → prune plan → history images → this turn's dedupe/truncation → image dedupe; an automatic breakpoint is skipped after history is actually rewritten. Replay, adjacent outbound prefixes and character-for-character rebuild are in `bench-prune/` (a separate directory, not a release file).
+
+Setting `"historyImageKeepTurns":1` keeps images from the most recent user turn (including this one) and omits earlier inline images that can be safely replaced. A placeholder only says an attachment once existed and contains no image detail; to reason about that image again later, resend it. A history image inside a cache-breakpoint-protected prefix (any row at or before the last message-row breakpoint) is kept byte-for-byte. If this plugin rewrites history images, it also skips the automatic breakpoint for that request.
 
 In OpenAI Responses requests, setting `historyImagePlaceholder` to `"image-slim"` switches to the image-slim slot format that agy-bridge recognizes, e.g. `[0.25 MB image left out here: omitted]`. `historyImageKeepTurns` must then be set to `1`–`32`. Each eligible old `input_image` is replaced, in place, with an `input_text`, including inline images in user messages and in `function_call_output` / `custom_tool_call_output` arrays. The format keeps block count and order. Under other protocols and with this option off, the history-image placeholder is `[historical image omitted]`.
 
-Every marker this plugin writes into model-visible text is neutral English, including image / history-image placeholders, locations, exact/prefix/suffix/multi-hunk dedupe, and smart/head-tail truncation. The plugin still recognizes the Chinese markers written by 0.3.0 (such as `[重复图片，已省略]`, `[历史图片，已省略]`) and the supported image-slim format: those old markers are never rewritten again, and their locations still protect the originals they point at. User text, the meaning of locations, and the protection logic do not change with language.
+Every marker this plugin writes into model-visible text is neutral English, including image / history-image placeholders, locations, exact/prefix/suffix/multi-hunk dedupe, smart/head-tail truncation, stale snapshots, structured distillation and input pruning. The plugin still recognizes the Chinese markers written by 0.3.0 (such as `[重复图片，已省略]`, `[历史图片，已省略]`) and the supported image-slim format: those old markers are never rewritten again, and their locations still protect the originals they point at. User text, the meaning of locations, and the protection logic do not change with language.
 
 Dependencies in the synchronous stage use only relative imports inside the plugin. The text algorithm borrows diff-match-patch's idea of stripping common prefixes and suffixes and reimplements it by line boundary, history range and gateway budget; image encoding keeps using sharp. [Magpie middleware](https://usemagpie.ai/docs/zh/plugins#middleware) · [diff-match-patch source](https://github.com/google/diff-match-patch/blob/62f2e689f498f9c92dbc588c58750addec9b1654/javascript/diff_match_patch_uncompressed.js#L135-L157) · [sharp resize](https://github.com/lovell/sharp/blob/fc32e0bd3f9111b80cf078df7b0cfc355695674e/lib/resize.js#L200-L249)
 
@@ -149,7 +218,13 @@ After upgrading an installed local directory, run `magpie plugin off magpie-sque
 magpie plugin options magpie-squeeze '{"maxEdge":1568,"quality":82,"toolDedupe":true,"truncateToolText":true,"cacheControl":"auto"}'
 ```
 
-From 0.4.0, `toolDedupe` (content-chunks) and `historyPrune` are on by default. Read the current options, merge your changes into the existing JSON, then submit the whole object; to roll back the default rewriting, add `"toolDedupe":false` and/or `"historyPrune":false` explicitly.
+From 0.4.0, `toolDedupe` (content-chunks) and `historyPrune` are on by default; 0.5.0 adds two more default-on passes, `snapshotFold` and `inputPrune`, plus cache-aligned batch pruning. `structuredTrim` stays an opt-in. Read the current options, merge your changes into the existing JSON, then submit the whole object; to roll back the default rewriting, add `"toolDedupe":false` and/or `"historyPrune":false` explicitly (the latter also switches off `snapshotFold` and `inputPrune`).
+
+Example with the 0.5.0 passes pinned on and the new sub-options spelled out:
+
+```bash
+magpie plugin options magpie-squeeze '{"snapshotFold":true,"inputPrune":{"supersedeWrites":true,"purgeErrors":true,"errorTurnDelay":4,"minBytes":1024},"historyPrune":{"triggerBytes":200000,"targetBytes":100000,"cacheAlign":true,"batchBytes":100000},"metrics":true,"metricsLog":true}'
+```
 
 ### Migrating from 0.3.0
 
@@ -207,12 +282,24 @@ Setting `historyTrim` to `false` turns off both history tool truncation and blan
 | `historyPrune.minFieldBytes` | `4096` | A single tool-result text must be at least this large to be a candidate. Range `256`–`1MiB` |
 | `historyPrune.scanMax` | `8388608` | Character budget for parsing, verification and counting; exhausting it makes the whole request pass through |
 | `historyPrune.protocols` | omitted (all supported) | Enable only for the listed protocols |
-| `historyImageKeepTurns` | `0` | `0` disables. Set `1`–`32` to keep the most recent N user turns (including this one); earlier inline images that can be safely replaced become placeholders |
+| `historyPrune.cacheAlign` | `true` | Prune in fixed watermark batches so a settled pruned prefix stays byte-identical across appended turns. `false` keeps the legacy greedy pass |
+| `historyPrune.batchBytes` | `triggerBytes - targetBytes` | Bytes saved per watermark batch; an explicit positive integer overrides the default. Range `1`–`16MiB` |
+| `snapshotFold` | `true` | **On by default.** Fold stale same-target snapshots (a re-read file, or the same read-only command run again) into `[stale snapshot: …]`. Needs `minBytes` (default `512`) as its floor. Set `false` to disable; automatically off when `historyPrune` is `false`, unless `snapshotFold:true` is given |
+| `inputPrune` | `true` | **On by default.** Prune bloated historical tool-call **arguments**; set `false` to disable, or an object overrides the sub-options below. Automatically off when `historyPrune` is `false`, unless `inputPrune:true` is given |
+| `inputPrune.supersedeWrites` | `true` | Replace a historical `Write`/`Edit` payload already superseded by a later complete successful full-file `Read` or `Write` on the same path |
+| `inputPrune.purgeErrors` | `true` | Replace the arguments of a failed call after `errorTurnDelay` model turns; the error result itself is kept |
+| `inputPrune.errorTurnDelay` | `4` | Model turns that must pass after the failed call. Minimum `1` |
+| `inputPrune.minBytes` | `1024` | Minimum argument/field size to consider. Minimum `128` |
+| `structuredTrim` | `false` | Set `true` explicitly to distill **historical** tool results by shape (test logs, listings, large JSON). Opt-in, independent of `truncateToolText` |
+| `structuredTrim` cut | see text | `headLines` `12` (`20` for a flat list), `tailLines` `15` (`10`), `perFile` `3`, `maxFiles` `40`, `blockBudget` `8000`, `minBytes` `4096` |
+| `metrics` | `false` | Exact before/after wire accounting per request into the in-process snapshot. Bodies above `256 KiB` are reported as `estimated` with `0` bytes rather than measured twice |
+| `metricsLog` | `false` | Emit one `squeeze: metrics {…}` JSON line per request (protocol, byte counts, stage counts, skip reason; never text or secrets). Implies a cheap stage-count summary; does not measure exact bytes unless `metrics` is also on |
+| `historyImageKeepTurns` | `0` | `0` disables. Set `1`–`32` to keep the most recent N user turns (including this one); earlier inline images that can be safely replaced become placeholders. Images inside a cache-breakpoint-protected prefix are always kept |
 | `historyImageProtocols` | omitted (all supported) | Limits history-image omission to the listed protocols |
 | `historyImagePlaceholder` | `"text"` | Default placeholder is `[historical image omitted]`. `"image-slim"` switches the slot format for Responses only, still requiring `historyImageKeepTurns` |
-| `cacheControl` | `"off"` | Only an explicit `"auto"` adds breakpoints to tool definitions and raw plain-text messages. Existing breakpoints or exceeding the scan cap (1,024 messages / 4,096 content blocks) keeps the client's setting. Any non-`"auto"` value injects nothing |
+| `cacheControl` | `"off"` | Only an explicit `"auto"` adds breakpoints to tool definitions and raw plain-text messages. Existing breakpoints or exceeding the scan cap (1,024 messages / 4,096 content blocks) keeps the client's setting. Any non-`"auto"` value injects nothing. An automatic breakpoint is also skipped for a request whose history was actually rewritten |
 | `scanMax` | `8388608` | History scan character budget, to protect the middleware's 250ms |
-| `debug` | `false` | Log this turn's dedupe/truncation counts and image-processing stats |
+| `debug` | `false` | Log each stage's per-request counts (`dedupe`, `truncate`, `imgDedupe`, `historyImages`, `historyTrim`, `snapshotFold`, `structured`, `inputPrune`, `historyPrune`) plus image-processing stats; implies `metricsLog` |
 
 ## Supported protocols
 
@@ -283,6 +370,24 @@ magpie-squeeze-output gc
 
 With `node --test`, the command runs tests only under an explicit `run`, and only once; the summary folds passing cases and keeps failing assertions, stacks, file line numbers and statistics. When the format is unrecognized, saving fails, a limit is exceeded, or there is no real byte gain, it does not re-run the tests — it falls back to the raw output.
 
+## Metrics and offline replay
+
+`metrics` and `metricsLog` are the in-gateway observability switches; `scripts/replay.mjs` is the offline counterpart. Both are **off by default**, and the default hot path records nothing.
+
+- `metrics: true` records exact before/after wire bytes per request into the in-process collector. To keep the hot path cheap, a body estimated above `256 KiB` is reported as `estimated: true` with `0` bytes instead of being serialized and UTF-8 counted twice.
+- `metricsLog: true` (or `debug: true`) prints one `squeeze: metrics {…}` line per request: protocol, byte counts, per-stage counts, `skipReason` (`none`, `not_writable`, `protected`, `prune_pass`, `no_savings`, `error`), and `estimated` when it applies. A pass-through prints only `{protocol, skipReason}`. Neither line ever carries prompt text, tool output, keys or image data.
+- The collector (`getMetricsSnapshot()` / `resetMetrics()`) keeps totals, per-protocol and per-skip-reason counts, per-stage counts and a bounded 64-entry ring buffer of compact summaries; `record()` only accepts a whitelist of numeric/enum fields, so anything else passed in is dropped. `ctx.report("ready"|"skipped", bytes)` is called with the saving clamped to `32768`.
+
+`scripts/replay.mjs` replays `onRequest` sequentially across every turn of a synthetic, sanitized multi-turn coding session. It measures per-turn and aggregate compression plus stage counts and the `skipReason` breakdown, and runs a **prefix-cache stability** check: whether the serialized historical prefix of turn *t* still reuses turn *t-1*'s prefix (so a real prompt cache would hit) or was invalidated by a rewrite. No network, no model calls, no `sharp`; it only exercises the middleware's pure rewrites.
+
+```bash
+node scripts/replay.mjs                                       # default fixture, human table
+node scripts/replay.mjs --fixture path/to/turns.json --json   # raw JSON
+node scripts/replay.mjs --options '{"snapshotFold":false,"cacheAlign":false}'
+```
+
+The fixture is either an array of turns or an object with a `turns` array, and `--options` is merged over `{"metrics":true,"cacheControl":"off"}`. Each row prints before/after wire bytes, the saving, the `skipReason`, `prefix` (`reused` / `INVALIDATED` / `first`) and the `ctx.report` code with its clamped byte count. The script lives in the repository's `scripts/` directory and is not part of the published `files` list.
+
 ## Verification
 
 Run in a sandbox without touching your own config or sign-ins:
@@ -300,7 +405,15 @@ m quota
 
 For acceptance, compare upstream bytes with the same input, check changed lines, history content and image parameters, and record the actual model's input and cache tokens separately. The plugin side only guarantees upstream bytes and markers; whether the provider hits cache and how many tokens are saved is decided by the model's `usage`. The plugin does not claim that default settings reduce your bill or slow context growth.
 
-Verifying default-on and rollback: with defaults (empty options or absent keys) this-turn dedupe (`toolDedupe`, content-chunks) and history pruning (`historyPrune`) should trigger, and the request should not grow. When `{"toolDedupe":false,"historyPrune":false}` is submitted explicitly, this turn's tool text, the history array and the client's existing `cache_control` that reach upstream should all be byte-for-byte identical (the same as the original request "without the plugin"). Then submit only `{"toolDedupe":false}` (only F off, history pruning still on) and only `{"historyPrune":false}` (only C off, dedupe still on), confirming each affects only its own capability; `"truncateToolText":true` alone truncates and does not dedupe. Test the default image behavior (re-encoding and duplicate-image omission) separately: with all other bytes unchanged, check whether duplicates become placeholders, whether originals are kept, and whether tool-call IDs and signature blocks stay untouched; do not mix its saving into claims about text rewriting.
+Verifying default-on and rollback: with defaults (empty options or absent keys) this-turn dedupe (`toolDedupe`, content-chunks), history pruning (`historyPrune`), snapshot folding (`snapshotFold`) and input pruning (`inputPrune`) should all trigger where their conditions hold, and the request should not grow. When `{"toolDedupe":false,"historyPrune":false}` is submitted explicitly, this turn's tool text, the history array and the client's existing `cache_control` that reach upstream should all be byte-for-byte identical (the same as the original request "without the plugin") — an explicit `historyPrune:false` also switches off `snapshotFold` and `inputPrune`. Then submit only `{"toolDedupe":false}` (only F off, history pruning still on) and only `{"historyPrune":false}` (only C off, dedupe still on), confirming each affects only its own capability; `"truncateToolText":true` alone truncates and does not dedupe. Test the default image behavior (re-encoding and duplicate-image omission) separately: with all other bytes unchanged, check whether duplicates become placeholders, whether originals are kept, and whether tool-call IDs and signature blocks stay untouched; do not mix its saving into claims about text rewriting.
+
+When verifying the narrowed protection, put an explicit `cache_control` on a message row in the middle of the history and compare: rows `0..K` must be byte-identical and rows after it must still prune/trim/dedupe. Move the breakpoint to `system` or `tools` and confirm the messages still compress while those two sections stay untouched. Set a **top-level** `body.cache_control` and confirm the whole request comes back byte-identical (apart from, at most, current-message duplicate-image omission).
+
+When verifying the cache-aligned watermark, run the same growing conversation turn by turn with `historyPrune` enabled and compare each request's pruned prefix (`0..k`, markers included) against the previous turn's: with `cacheAlign` at its default the settled batch must stay byte-identical as turns are appended; with `cacheAlign:false` the prefix may be re-cut. `replay`'s `prefix` column reports exactly this (`reused` / `INVALIDATED`).
+
+When verifying snapshot folding and input pruning, give one request three full reads of the same path spaced across turns: the older two become `[stale snapshot: …]` naming the newest, and rereading a different slice of the same file folds nothing. For input pruning, put a large `Write` payload on a path that is later fully read, and a large failed `Bash` argument; with defaults the `Write` content and the failed call's payload become `[input pruned: …]` after `errorTurnDelay` turns, while the tool results themselves stay verbatim.
+
+When verifying structured distillation, turn on `{"structuredTrim":true,"historyPrune":false,"toolDedupe":false}` and compare old test-log, listing and JSON results: each must keep its head, every failing block and its tail summary (or its top-level JSON keys and status evidence) while strictly shrinking on the wire, and the current turn plus the latest complete turn must stay unchanged.
 
 When verifying history tool truncation, compare `historyTrim: false` and `historyTrim: {"maxToolLength":2000}` on the same request. Check that eligible old tool text is shorter and tool-call IDs still match. This turn's tool result should be the same as with `historyTrim` off; for the test, pick a result that will not trigger diff compression or this-turn truncation.
 
@@ -308,12 +421,12 @@ When verifying blank-line folding, place a run of newlines both inside and outsi
 
 When verifying history-image omission, give four user turns one distinct inline image each, with assistant replies between them. Compare the request sent upstream on turn 4. `0` keeps the history images. `1` keeps turn 4's image and replaces eligible images from turns 1–3 with placeholders. Under Responses, also switch to `"image-slim"` and check each replaced image has a corresponding `input_text` in its original position. After adding an explicit `cache_control` to an Anthropic request, `1` should also keep the history images.
 
-Local unit tests (Node 22):
+Local unit tests (Node 20+):
 
 ```bash
 cd magpie-squeeze
 npm install --omit=dev
-node --test
+node --test test/*.cjs test/*.mjs
 ```
 
 Re-test the image hook with the Bun runtime Magpie downloads (adjust the path to the local cache; the Windows executable has `.exe`):
@@ -321,6 +434,16 @@ Re-test the image hook with the Bun runtime Magpie downloads (adjust the path to
 ```bash
 "${XDG_CACHE_HOME:-$HOME/.cache}/magpie/bun/1.4.2/magpie-bun" test test/images.test.cjs
 ```
+
+### 0.5.0
+
+- **Cache-aligned batch pruning.** `historyPrune` now commits fixed-size watermark batches (`cacheAlign`, `batchBytes`) instead of re-cutting the prefix down to `targetBytes` each turn, so a settled pruned prefix stays byte-for-byte identical while turns are appended and the prompt cache built on it keeps hitting.
+- **Narrowed protection.** A `cache_control` on a message row protects that row and its `0..K` prefix only, leaving later rows fully eligible; a `cache_control` on `system`/`tools` protects nothing beyond those sections. Signed blocks and encrypted fields pin only their own carrier. Only a top-level `body.cache_control` or cached content still passes the whole request through (with at most current-message duplicate-image omission). Anthropic thinking blocks and Responses reasoning items are now skipped cleanly rather than making a request unsupported.
+- **`snapshotFold` (default on).** Stale same-target snapshots — a file read again, or the same read-only command run again — are replaced by `[stale snapshot: N chars of "path" superseded by message R text K]`. Conservative: only a newer successful result supersedes, reads need a covering range, shell commands must be identical and strictly read-only, and the superseding row is pinned.
+- **`structuredTrim` (opt-in).** Tool-aware distillation of historical tool results: test/command logs keep head, failing blocks and tail; listings keep coverage and counts; large JSON stays valid and keeps status evidence.
+- **`inputPrune` (default on).** Historical tool-call **arguments** — superseded `Write`/`Edit` payloads (`supersedeWrites`) and old failed calls (`purgeErrors`, after `errorTurnDelay` turns) — become `[input pruned: …]` while results stay verbatim and identity keys are preserved.
+- **`metrics` / `metricsLog` and offline replay.** Exact-or-estimated per-request accounting with a bounded, zero-PII snapshot, plus `scripts/replay.mjs` for per-turn savings and prefix-cache stability.
+- **Large-request performance.** Above `256 KiB` the metrics pass reports `estimated` instead of doing two full serialize+UTF-8 passes, and the prune preflight skips marker scanning for long strings that contain no marker character, keeping `onRequest` fast on 1 MB+ bodies.
 
 ### 0.4.2 (local patch candidate)
 
@@ -378,7 +501,7 @@ A single 2,120-character tool output repeated saves about 1.9KB / 378 input toke
 
 ## 0.4.0 default-on and performance boundaries
 
-From 0.4.0, the gateway main package enables **ContextPilot content-defined chunk dedupe (`toolDedupe` + `toolDedupeMode:"content-chunks"`)** and **history tool-result pruning (`historyPrune`)** **by default**; both can be disabled with an explicit `false` for a byte-for-byte passthrough (see "Independent rollback of each").
+From 0.4.0, the gateway main package enables **ContextPilot content-defined chunk dedupe (`toolDedupe` + `toolDedupeMode:"content-chunks"`)** and **history tool-result pruning (`historyPrune`)** **by default**; 0.5.0 adds `snapshotFold` and `inputPrune` to that default-on set. All can be disabled with an explicit `false` for a byte-for-byte passthrough (see "Independent rollback of each"). The numbers below are the 0.4.0 measurement of the `toolDedupe` default and were not re-measured for 0.5.0.
 
 - **ContextPilot content-defined chunking (`toolDedupe` default `true`, `toolDedupeMode` default `"content-chunks"`)**: locates head/tail changes and whole-block shifts in duplicate historical text by full-line content, then still verifies source lines, positions and actual online references character by character, with a per-request work budget that falls back to the verified old result when exhausted.
   Behavior branches (keep them distinct):
@@ -418,7 +541,9 @@ Or by path: `magpie plugin rm "C:/Users/20438/Desktop/picture slime/magpie-squee
 - Image transfer can be measured directly in bytes. Visual tokens are computed from a specific model's image size, tiling and detail settings; JPEG file size cannot be converted to tokens directly.
 - **The middleware has no I/O**: moejs has no fetch / timers / Node APIs, so image decoding can only happen in the Bun hook.
 - **Don't change parameters or upgrade sharp mid-session**: a change in encoding parameters or encoder version can change the generated image. Switching at the start of a new session is recommended.
-- **Text is compressed by default**: 0.4.0 turns on `toolDedupe` (content-chunks) and `historyPrune` by default, so conversational tool text is deduplicated/pruned by default; use `{"toolDedupe":false,"historyPrune":false}` for no rewriting. Rewriting this turn's tool text can affect the next turn's provider prefix cache; verify the benefit yourself via usage. `truncateToolText` stays off by default.
+- **Text is compressed by default**: `toolDedupe` (content-chunks), `historyPrune`, `snapshotFold` and `inputPrune` are on by default, so conversational tool text — and now some tool-call arguments — is deduplicated/folded/pruned by default; use `{"toolDedupe":false,"historyPrune":false}` for no rewriting (that also switches off `snapshotFold` and `inputPrune`). Rewriting this turn's tool text can affect the next turn's provider prefix cache; verify the benefit yourself via usage. `truncateToolText` and `structuredTrim` stay off by default.
+- **The new passes are lossy and cannot be rebuilt**: a stale folded snapshot, a pruned old result and a pruned tool-call argument are gone from later requests. Markers disclose *what* was removed and, for snapshots and superseded writes, which newer message carries the current evidence — but not the original bytes. Replay quantifies the default gap (`node scripts/replay.mjs`).
+- **`minBytes` is shared by three consumers**: the image re-encode floor (`65536`), the `snapshotFold` floor (`512`) and the `structuredTrim` floor (`4096`) read the same key. Submitting a standalone `minBytes` moves all of them; a very large value can silently switch snapshot folding and structured distillation off.
 - **The image disk cache is not in Magpie's data directory**: it is at `$XDG_CACHE_HOME/magpie-squeeze/img-v3` (`~/.cache/magpie-squeeze/img-v3` when unset), kept after uninstall and deleted manually when needed; it holds encoded images and "no re-encode benefit" verdict records.
 - **L2 history summarization is not implemented**: that needs rewriting whole history and explicitly accepting a one-time cache reset; it belongs to a later-stage switch and is not done by default.
 - Images are deduplicated only when an exact original exists in the current request. If the client keeps a differently encoded image, deleted the original, or exceeds the history scan budget, this turn's image is kept.
