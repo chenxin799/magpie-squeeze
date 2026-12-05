@@ -187,6 +187,19 @@ test("collector drops forbidden fields even when a caller mis-passes them", () =
 // 4. Backward compatibility: a bytes-only record keeps the old compact key set
 // ---------------------------------------------------------------------------
 
+test("snapshot copies counts and timing instead of exposing collector state", () => {
+  M.resetMetrics();
+  M.recordMetrics({ protocol: "anthropic", beforeBytes: 10, afterBytes: 10, savedBytes: 0,
+    counts: { messages: 2, toolCalls: 1, toolResults: 1, inputPrune: 0 },
+    timing: { onRequestMs: 1, preparePruneMs: 0.2, inputPruneMs: 0.1 } });
+  const snapshot = M.getMetricsSnapshot();
+  snapshot.recent[0].counts.messages = 999;
+  snapshot.recent[0].timing.onRequestMs = 999;
+  const fresh = M.getMetricsSnapshot().recent[0];
+  assert.equal(fresh.counts.messages, 2);
+  assert.equal(fresh.timing.onRequestMs, 1);
+});
+
 test("a record without counts/timing keeps the original compact key set", () => {
   M.resetMetrics();
   M.recordMetrics({ protocol: "chat", beforeBytes: 100, afterBytes: 80, savedBytes: 20, skipReason: "none" });

@@ -214,7 +214,8 @@ export function createMetricsCollector() {
       byProtocol: { ...state.byProtocol },
       bySkipReason: { ...state.bySkipReason },
       byStage: { ...state.byStage },
-      recent: state.recent.map((s) => ({ ...s, stages: { ...s.stages } })),
+      recent: state.recent.map((s) => ({ ...s, stages: { ...s.stages },
+        ...(s.counts ? { counts: { ...s.counts } } : {}), ...(s.timing ? { timing: { ...s.timing } } : {}) })),
     };
   }
 
