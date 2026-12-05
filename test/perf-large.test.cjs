@@ -239,3 +239,29 @@ test("scan skip never changes a pin: a marker-bearing long blob is still detecte
   const gMarker = preparePrune(mk(markerBlob), "anthropic", { triggerBytes: 4096 });
   assert.equal(gMarker.pinnedFields.size, 1, "the marker-bearing long blob is detected and its field pinned");
 });
+
+test("the tail watermark's UTF-8 count stops at its threshold on a 1MB+ body", () => {
+  // The watermark is counted inside the shared preflight walk, which is already budgeted. It must not
+  // add a second pass over a large message array: counting saturates at the threshold, so a body whose
+  // message text is far above it costs only the strings needed to reach the threshold.
+  const { preparePrune } = require(path.join(ROOT, "squeeze.prune.js"));
+  const body = anthropicLarge();
+  body.messages[body.messages.length - 1].content.push({ type: "text", text: "tail",
+    cache_control: { type: "ephemeral" } });
+  const raw = { triggerBytes: 200000, targetBytes: 100000 };
+  const full = preparePrune(body, "anthropic", { ...raw, scanMax: 8388608 });
+  assert.equal(full.msgBytes, 200000, "the count saturates at the 200000-byte threshold");
+  assert.equal(full.tailBypassed, true, "the breakpoint on the last row is the rolling tail and peels");
+  // Timing: the counted pass stays in the same order as the uncounted one (it only short-circuits).
+  const time = (opts) => {
+    preparePrune(clone(body), "anthropic", opts);
+    const t0 = performance.now();
+    for (let i = 0; i < 5; i++) preparePrune(clone(body), "anthropic", opts);
+    return (performance.now() - t0) / 5;
+  };
+  const counted = time({ ...raw, scanMax: 8388608 });
+  const uncounted = time({ ...raw, scanMax: 8388608, tailCacheControl: "bypass" });
+  assert.ok(counted < TIME_BOUND_MS, `counted preflight: ${counted.toFixed(1)}ms < ${TIME_BOUND_MS}ms`);
+  assert.ok(counted < uncounted + 60,
+    `counting adds no full extra pass (${counted.toFixed(1)}ms counted vs ${uncounted.toFixed(1)}ms uncounted)`);
+});

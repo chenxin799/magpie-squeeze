@@ -1,7 +1,7 @@
 // Request-wide preflight for historyPrune. No writes until references, budget, success and the
 // watermark plan have all been checked. Only keep in-request indexes, never the omitted originals.
 import { isInlineOrigin, isToolOutputItem } from "./squeeze.images.js";
-import { visitText } from "./squeeze.text.js";
+import { utf8Bytes, visitText } from "./squeeze.text.js";
 import { collectResults } from "./squeeze.prune.protocol.js";
 
 const MAX_NODES = 16384;
@@ -78,7 +78,7 @@ const SCAN_GATE = /[[\] 已见同【]/;
 
 // Uses the exact delta writer's ordinal traversal (including its error exclusions). The separate
 // outer JSON walk finds marker *carriers* even in errors, tool args, system or protected metadata.
-function checkReferences(body, rows, proto, spend, budget) {
+function checkReferences(body, rows, proto, spend, budget, msgByteCap) {
   const pinnedRows = new Set(), textSourceRows = new Set(), imagePins = new Set();
   // Fields carrying a lossy marker or an unparseable reserved-keyword fragment are pinned verbatim;
   // their row is NOT pinned, so sibling fields and other turns still prune.
@@ -97,7 +97,13 @@ function checkReferences(body, rows, proto, spend, budget) {
   let wholeProtected = false;
   let protectedThroughRow = -1;
   const cacheRows = new Set();
-  let msgChars = 0;
+  // `msgBytes` is the tail watermark's quantity: the UTF-8 bytes of every string leaf under the
+  // message array (the `cache_control` bookkeeping below is not part of it). Each string is measured as
+  // the text itself, before JSON quoting, which is the same rule the tool-result byte totals use. The
+  // `system`/`tools` sections are outside the message array and are never counted. Counting saturates
+  // at `msgByteCap` (the watermark threshold), so once the total is at or above it, no further string
+  // is scanned character by character.
+  let msgBytes = 0;
   const finalRow = rows.length - 1;
   let referenceFinalRow = false, referenceForward = false;
   function source(row, ordinal) {
@@ -258,7 +264,7 @@ function checkReferences(body, rows, proto, spend, budget) {
     spend(1);
     if (--nodes < 0 || depth > 48) stop();
     if (typeof value === "string") {
-      if (row >= 0) msgChars += value.length;
+      if (row >= 0 && msgBytes < msgByteCap) msgBytes += utf8Bytes(value, msgByteCap - msgBytes);
       scanMaybeJson(value, row, obj, key);
       return;
     }
@@ -281,7 +287,7 @@ function checkReferences(body, rows, proto, spend, budget) {
   }
   walk(body, -1, 0, null, null, true);
   return { pinnedRows, textSourceRows, imagePins, pinnedFields, protectedObjs, hasReference,
-    protected: wholeProtected, protectedThroughRow, cacheRows, msgChars,
+    protected: wholeProtected, protectedThroughRow, cacheRows, msgBytes,
     referenceFinalRow, referenceForward };
 }
 
@@ -341,16 +347,20 @@ export function preparePrune(body, proto, raw, hostOpts) {
   const wantBatch = record(raw) && Number.isSafeInteger(raw.batchBytes) && raw.batchBytes > 0;
   const batchBytes = cacheAlign && (wantBatch || target > 0)
     ? integer(raw.batchBytes, Math.max(1, trigger - target), 1, MAX_BYTES) : 0;
-  const ref = checkReferences(body, rows, proto, spend, budget);
   const tailMode = resolveTailMode(raw, hostOpts);
   const rawWatermark = record(raw) && raw.tailWatermarkBytes !== undefined ? raw.tailWatermarkBytes
     : record(hostOpts) ? hostOpts.tailWatermarkBytes : undefined;
+  // The rolling tail's high-watermark, in message UTF-8 bytes (`tailWatermarkBytes`). It defaults to
+  // the same trigger that prunes tool-result text, and is clamped to the same 1 KiB - 16 MiB range.
   const tailTrigger = integer(rawWatermark, trigger, 1024, MAX_BYTES);
+  // The message byte count saturates at the threshold, so a request already above it stops counting
+  // its remaining strings. `bypass` never reads the count, so it does not pay for one at all.
+  const ref = checkReferences(body, rows, proto, spend, budget, tailMode === "bypass" ? 0 : tailTrigger);
   const finalRow = rows.length - 1;
   let protectedThroughRow = ref.protectedThroughRow;
   let tailBypassed = false;
   if (!ref.protected && finalRow >= 0 && ref.cacheRows.has(finalRow)
-    && (tailMode === "bypass" || (tailMode === "watermark" && ref.msgChars >= tailTrigger))) {
+    && (tailMode === "bypass" || (tailMode === "watermark" && ref.msgBytes >= tailTrigger))) {
     const cutoff = tailModelCutoff(rows, proto, spend);
     let mid = -1;
     for (const r of ref.cacheRows) {

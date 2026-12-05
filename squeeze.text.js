@@ -5,6 +5,32 @@ export function signed(block) {
     || block.thought_signature != null || block.signature != null);
 }
 
+// UTF-8 byte count of a string as the text itself, before JSON quoting — the same rule the
+// tool-result byte totals use (squeeze.prune.protocol.js): a valid surrogate pair is 4 bytes, an
+// unpaired surrogate 3 because each half is encoded on its own. No Buffer, so Node and the moejs
+// no-Buffer hot path count identically. Counting stops once it reaches `room`, so a caller that only
+// needs "at or above the threshold" never scans a string past it; the result is then exactly `room`.
+// ASCII is the overwhelmingly common case here (tool output, base64 image data), so a whole string of
+// it costs one regex scan rather than a per-code-unit loop.
+const NON_ASCII = /[^\x00-\x7f]/;
+export function utf8Bytes(text, room = Infinity) {
+  if (!NON_ASCII.test(text)) return text.length < room ? text.length : room;
+  let n = 0;
+  const len = text.length;
+  for (let i = 0; i < len && n < room; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 0x80) n += 1;
+    else if (c < 0x800) n += 2;
+    else if (c >= 0xd800 && c <= 0xdbff) {
+      const d = i + 1 < len ? text.charCodeAt(i + 1) : 0;
+      if (d < 0xdc00 || d > 0xdfff) { n += 3; continue; }
+      n += 4;
+      i++;
+    } else n += 3;
+  }
+  return n > room ? room : n;
+}
+
 // 历史和本轮用同一规则枚举文本，保留签名块、错误与结构化元数据。
 export function visitText(item, proto, steps, emit) {
   // Charge each field as it is enumerated so a caller can bound the whole pass by the shared budget;
