@@ -355,11 +355,17 @@ function historyPolicy(body, items, proto, keep, chars, guard) {
     return { end, pinned };
   }
   if (body.cache_control != null) return null;
-  for (let i = 0; i < items.length; i++) {
+  // Only rows strictly before `end` are ever rewritten by the loop below, so only those need a marker
+  // scan. Locators and cache breakpoints in the retained tail are already handled by the preflight
+  // (`guard.imagePins`, `guard.pinnedRows`, `protectedThroughRow`). One consequence matters: a rolling
+  // `cache_control` on the final row — the very breakpoint the tail watermark bypass ignores — must not
+  // abort the whole history-image policy, or enabling the bypass would still leave every old image in
+  // place. Signed blocks pin their own objects in the preflight, so the guarded scan does not bail.
+  for (let i = 0; i < end; i++) {
     // A row inside the cached prefix is left byte-identical, so its own content never needs pinning.
     if (i <= guard.protectedThroughRow) continue;
     if (guard.pinnedRows.has(i) || guard.textSourceRows.has(i)) continue;
-    if (!inspectHistory(rowContent(items[i], proto), proto, i + 1, pinned, inspection, 0, true)) return null;
+    if (!inspectHistory(rowContent(items[i], proto), proto, i + 1, pinned, inspection, 0, false)) return null;
   }
   return { end, pinned };
 }

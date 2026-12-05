@@ -331,3 +331,36 @@ test("rolling tail bypass keeps earlier explicit mid-history breakpoints protect
   onRequest(foldBelow, { protocol: "anthropic", options: { tailCacheControl: "bypass", historyPrune: { triggerBytes: 200000 } } });
   assert.match(foldBelow.messages[2].content[0].content, /^\[stale snapshot: /, "bypass mode folds below triggerBytes");
 });
+
+test("history image omission still runs once the rolling tail is bypassed", () => {
+  // A stateless client re-sends its full history and puts cache_control on the final row every turn.
+  // Before this fix that single rolling breakpoint aborted the whole history-image policy, so the
+  // tail bypass unlocked pruning but left every old image in the request.
+  const IMG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+Xl1sAAAAASUVORK5CYII=";
+  const image = () => ({ type: "image", source: { type: "base64", media_type: "image/png", data: IMG } });
+  const withImage = (text, tail) => ({ messages: [
+    { role: "user", content: [{ type: "text", text: "look" }, image()] },
+    { role: "assistant", content: "ok" },
+    { role: "user", content: [{ type: "text", text }, ...(tail ? [image()] : [])] },
+    { role: "assistant", content: [{ type: "tool_use", id: "c1", name: "bash", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "c1", content: "r1" }] },
+    { role: "assistant", content: "ok" },
+    { role: "user", content: [{ type: "text", text: "end", cache_control: { type: "ephemeral" } }] },
+  ] });
+  // waterfall under the watermark keeps the old image (documented default).
+  const small = withImage("hi");
+  onRequest(small, { protocol: "anthropic", options: { historyImageKeepTurns: 3 } });
+  assert.equal(small.messages[0].content[1].type, "image", "below the watermark nothing is rewritten");
+
+  // Above the watermark the rolling tail is bypassed, so the historical image may go.
+  const big = withImage("x".repeat(240000), true);
+  onRequest(big, { protocol: "anthropic", options: { historyImageKeepTurns: 1 } });
+  assert.equal(big.messages[0].content[1].type, "text", "bypassed tail lets the old image be omitted");
+  assert.ok(isHistory(big.messages[0].content[1].text), "and it is replaced by the history marker");
+  assert.equal(big.messages[2].content[1].type, "text", "the second historical image is omitted too");
+  assert.equal((JSON.stringify(big).match(/\[historical image omitted\]/g) || []).length, 2,
+    "every image outside the retained tail is replaced, none left inline");
+});
+function isHistory(text) {
+  return typeof text === "string" && text.startsWith("[historical image omitted]");
+}
