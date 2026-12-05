@@ -513,6 +513,8 @@ test("a downstream traversal budget still bounds the pass without a request-wide
   const full = {};
   assert.equal(replaceHistoryImages(ample, "gemini", KEEP_ONE, undefined, full), 1);
   assert.equal(full.failed, undefined);
+});
+
 // The scan budget must be spent oldest-first so a stateless client that re-sends
 // its whole transcript cannot make a previously replaced image revert. Before the
 // fix `scanMax` was one per-request char budget spent newest-first, so every newly
