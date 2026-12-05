@@ -578,14 +578,19 @@ function plainUserText(block) {
 }
 
 function injectCacheControl(body, last, allowMessage) {
-  if (hasCacheControl(body)) return;
+  if (hasCacheControl(body)) return false;
+  let injected = false;
   if (Array.isArray(body.tools) && body.tools.length) {
     const tool = body.tools[body.tools.length - 1];
-    if (tool && typeof tool === "object") tool.cache_control = { type: "ephemeral" };
+    if (tool && typeof tool === "object") {
+      tool.cache_control = { type: "ephemeral" };
+      injected = true;
+    }
   }
-  if (!allowMessage || !last || last.role !== "user" || !Array.isArray(last.content)) return;
-  if (!last.content.length || !last.content.every(plainUserText)) return;
+  if (!allowMessage || !last || last.role !== "user" || !Array.isArray(last.content)) return injected;
+  if (!last.content.length || !last.content.every(plainUserText)) return injected;
   last.content[last.content.length - 1].cache_control = { type: "ephemeral" };
+  return true;
 }
 
 // Bounded scan of ONE writable row for anything that forbids a last-message-only image rewrite.
@@ -681,7 +686,7 @@ export function onRequest(body, ctx) {
     const metricsOff = o.metrics !== true;
     const metricsWire = (b) => {
       if (metricsOff) return { bytes: 0, estimated: false };
-      if (estimateJsonBytes(b) <= METRICS_EXACT_MAX_BYTES) return { bytes: measureWireBytes(b), estimated: false };
+      if (estimateJsonBytes(b, METRICS_EXACT_MAX_BYTES) <= METRICS_EXACT_MAX_BYTES) return { bytes: measureWireBytes(b), estimated: false };
       return { bytes: 0, estimated: true };
     };
     const before = metricsWire(body);
@@ -728,7 +733,7 @@ export function onRequest(body, ctx) {
       const imgDedupe = imageOnlyPass(body, proto, o, guard);
       if (o.debug) console.log("squeeze: " + proto + " protected=historyPrune image-only dedupe=" + imgDedupe);
       if (metricsOn) {
-        const after = metricsWire(body);
+        const after = (!bytesEstimated && imgDedupe > 0) ? metricsWire(body) : before;
         const afterBytes = after.bytes;
         const estimated = bytesEstimated || after.estimated;
         const saved = estimated ? 0 : Math.max(0, beforeBytes - afterBytes);
@@ -844,8 +849,9 @@ export function onRequest(body, ctx) {
     // "auto" injects breakpoints: missing options and every other value leave the client's own
     // markers exactly as sent, so installing the plugin never changes cache boundaries on its own.
     // Adding a breakpoint after a real history rewrite would mark a different prefix for caching.
+    let cacheInjected = false;
     if (!historyImages && !trimmed && !folded && !structured && !inputPruned && !pruned.length && !(guard && guard.hasReference) && proto === "anthropic" && o.cacheControl === "auto") {
-      injectCacheControl(request, workRows[workRows.length - 1], deduped + truncated + imgDeduped === 0);
+      cacheInjected = injectCacheControl(request, workRows[workRows.length - 1], deduped + truncated + imgDeduped === 0);
     }
     // 历史截断可能替换了某些条目/块，把它们写回入参的数组；未改动时 rows、request 与 body 同源，
     // 此赋值是幂等的（无改写）。全部逻辑都作用在 request/workRows 上，最后只需回写一次。
@@ -856,14 +862,14 @@ export function onRequest(body, ctx) {
     if (o.debug && opts.chunks) console.log("squeeze: chunks " + JSON.stringify({ ...opts.chunks.used,
       stopped: opts.chunks.stopped, accepted: opts.chunks.accepted, builtFields: opts.chunks.builtFields }));
     if (metricsOn) {
-      const after = metricsWire(body);
+      const stageHits = deduped + truncated + imgDeduped + pruned.length + folded + inputPruned
+        + (structured ? 1 : 0) + (historyImages ? 1 : 0) + (trimmed ? 1 : 0);
+      const after = (!bytesEstimated && (stageHits > 0 || cacheInjected)) ? metricsWire(body) : before;
       const afterBytes = after.bytes;
       const estimated = bytesEstimated || after.estimated;
       // Exact (bytes) only when `metrics` measured both ends below the size gate; otherwise a delta
       // derived from what the stages reported, so `metricsLog`/`debug` stay cheap and never touch a
       // second full body. An estimated (large) body reports 0 saved so it is never mistaken for exact.
-      const stageHits = deduped + truncated + imgDeduped + pruned.length + folded + inputPruned
-        + (structured ? 1 : 0) + (historyImages ? 1 : 0) + (trimmed ? 1 : 0);
       const saved = (!metricsOff && !estimated)
         ? Math.max(0, beforeBytes - afterBytes)
         : Math.max(0, stageHits);

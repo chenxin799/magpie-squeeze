@@ -64,6 +64,21 @@ test("measureWireBytes matches Buffer.byteLength(JSON.stringify) and never throw
   assert.equal(M.measureWireBytes(cyc), 0);
 });
 
+test("estimateJsonBytes supports early exit at limit without reading later nodes", () => {
+  let visitedTail = false;
+  const obj = {
+    head: "x".repeat(200),
+    get tail() {
+      visitedTail = true;
+      return "y".repeat(200);
+    },
+  };
+  assert.ok(M.estimateJsonBytes(obj, 100) > 100, "stops once limit is exceeded");
+  assert.equal(visitedTail, false, "later properties are not walked once cap is crossed");
+  assert.ok(M.estimateJsonBytes(obj) > 400, "without limit walks full object");
+  assert.equal(visitedTail, true);
+});
+
 // ---------------------------------------------------------------------------
 // 2. recordMetrics / snapshot / reset + ring buffer bound
 // ---------------------------------------------------------------------------
@@ -167,6 +182,20 @@ test("ctx.report is called with skipped + 0 on a passthrough / no-op", () => {
   const snap = M.getMetricsSnapshot();
   assert.equal(snap.rewritten, 0);
   assert.equal(snap.bySkipReason.no_savings, 1);
+  assert.equal(snap.recent[0].afterBytes, snap.recent[0].beforeBytes, "unmodified body keeps exact byte count");
+});
+
+test("cacheControl auto injection still updates afterBytes when stageHits is 0", () => {
+  M.resetMetrics();
+  const body = anth("hist unique text", "current unique text different");
+  const before = M.measureWireBytes(body);
+  onRequest(body, { protocol: "anthropic", options: { metrics: true, historyPrune: false, cacheControl: "auto" } });
+  const after = M.measureWireBytes(body);
+  assert.ok(after > before, "cache_control was injected");
+  const entry = M.getMetricsSnapshot().recent[0];
+  assert.equal(entry.beforeBytes, before);
+  assert.equal(entry.afterBytes, after);
+  assert.equal(entry.skipReason, "no_savings");
 });
 
 test("o.metrics === true populates the snapshot accurately", () => {

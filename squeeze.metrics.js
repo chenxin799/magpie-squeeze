@@ -53,41 +53,45 @@ export function measureWireBytes(body) {
 // counted at their UTF-16 length (exact for ASCII such as base64, a lower bound otherwise). It never
 // throws and holds no body text. A body this walk rates above the caller's threshold is measured as 0.
 const EST_MAX_NODES = 1 << 20;
-export function estimateJsonBytes(body) {
+export function estimateJsonBytes(body, limit) {
+  const cap = typeof limit === "number" && limit >= 0 ? limit : Infinity;
   let nodes = EST_MAX_NODES;
+  let total = 0;
   function walk(v, depth) {
-    if (depth > 96) return 0;
+    if (total > cap || depth > 96) return;
     // Past the node cap the size is unknown; treat it as "too large to measure" so the caller skips the
     // full measurement rather than falling back to it on a pathological many-node body.
-    if (--nodes < 0) return 4 * 1024 * 1024;
-    if (v === null) return 4;
+    if (--nodes < 0) { total += 4 * 1024 * 1024; return; }
+    if (v === null) { total += 4; return; }
     const t = typeof v;
-    if (t === "string") return v.length + 2;
-    if (t === "number") return Number.isFinite(v) ? String(v).length : 4;
-    if (t === "boolean") return v ? 4 : 5;
-    if (t !== "object") return 0;
-    let n, i;
+    if (t === "string") { total += v.length + 2; return; }
+    if (t === "number") { total += Number.isFinite(v) ? String(v).length : 4; return; }
+    if (t === "boolean") { total += v ? 4 : 5; return; }
+    if (t !== "object") return;
     if (Array.isArray(v)) {
-      n = 2; // [ ]
-      for (i = 0; i < v.length; i++) {
+      total += 2 + (v.length > 1 ? v.length - 1 : 0); // [ ] and commas
+      for (let i = 0; i < v.length; i++) {
         const x = v[i];
         const xt = typeof x;
-        n += (i > 0 ? 1 : 0) + ((xt === "undefined" || xt === "function" || xt === "symbol") ? 4 : walk(x, depth + 1));
+        if (xt === "undefined" || xt === "function" || xt === "symbol") total += 4;
+        else walk(x, depth + 1);
+        if (total > cap || nodes < 0) return;
       }
-      return n;
+      return;
     }
-    n = 2; // { }
+    total += 2; // { }
     let first = true;
     for (const k in v) {
       const x = v[k];
       const xt = typeof x;
       if (xt === "undefined" || xt === "function" || xt === "symbol") continue;
-      n += (first ? 0 : 1) + k.length + 3 + walk(x, depth + 1); // key quotes+colon + value
+      total += (first ? 0 : 1) + k.length + 3; // comma + key quotes + colon
       first = false;
+      walk(x, depth + 1);
+      if (total > cap || nodes < 0) return;
     }
-    return n;
   }
-  try { return walk(body, 0); } catch { return 0; }
+  try { walk(body, 0); return total; } catch { return 0; }
 }
 
 function nonNegInt(value) {
