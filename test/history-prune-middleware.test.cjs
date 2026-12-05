@@ -409,50 +409,7 @@ test("history image scan budget is spent oldest-first, keeping the shared prefix
     prevPlaceholders = placeholderCount;
   }
 });
-test("history image scan budget is spent oldest-first, keeping the shared prefix cache-stable", () => {
-  // A stateless client re-sends its whole transcript each turn. With keep=1, an older turn's images are
-  // omitted — but only as many as `scanMax` lets one request touch. Before the fix the budget was spent
-  // newest-first, so each newly appended turn pushed it onto fresher rows: a placeholder from the prior
-  // turn reappeared as an original, the shared history prefix diverged every turn (an upstream prompt
-  // cache miss) and the body grew back. Oldest-first always omits the same oldest rows, so the prefix a
-  // later turn shares with the previous one stays byte-identical (`scanMax` is still a hard cap).
-  const seedImg = (seed) => ({ type: "image", source: {
-    type: "base64", media_type: "image/png", data: Buffer.alloc(45000, seed & 0xff).toString("base64"),
-  } });
-  const text = (s) => ({ type: "text", text: s });
-  const PER = 3;
-  const turn = (t) => {
-    const messages = [];
-    for (let k = 1; k < t; k++) {
-      const content = [text("turn " + k + " " + "z".repeat(150))];
-      for (let j = 0; j < PER; j++) content.push(seedImg(k * 10 + j));
-      messages.push({ role: "user", content });
-      messages.push({ role: "assistant", content: "ok" });
-    }
-    const content = [text("turn " + t + " " + "z".repeat(150))];
-    for (let j = 0; j < PER; j++) content.push(seedImg(t * 10 + j));
-    messages.push({ role: "user", content });
-    return { messages };
-  };
-  const options = { historyImageKeepTurns: 1, scanMax: 200000, cacheControl: "off", toolDedupe: false, historyPrune: false };
-  let prevHistory = null, prevPlaceholders = 0;
-  for (let t = 2; t <= 9; t++) {
-    const body = turn(t);
-    onRequest(body, { protocol: "anthropic", options });
-    const history = body.messages.slice(0, -1);
-    const placeholderCount = (JSON.stringify(history).match(/\[historical image omitted\]/g) || []).length;
-    assert.ok(placeholderCount > 0, `turn ${t}: some history image is omitted`);
-    assert.ok(placeholderCount >= prevPlaceholders, `turn ${t}: placeholder count never regresses`);
-    if (prevHistory) {
-      // The previous turn's history is a strict prefix of this turn's; it must be byte-identical, or the
-      // upstream cache cannot hit and the request body rebounds.
-      assert.equal(JSON.stringify(history.slice(0, prevHistory.length)), JSON.stringify(prevHistory),
-        `turn ${t}: shared history prefix is byte-identical (no replaced image reverted)`);
-    }
-    prevHistory = history;
-    prevPlaceholders = placeholderCount;
-  }
-});
+
 // The tail watermark's quantity (0.5.0): message UTF-8 bytes, not UTF-16 code units.
 // ---------------------------------------------------------------------------
 
