@@ -858,7 +858,9 @@ export function onRequest(body, ctx) {
     if (o.debug) console.log("squeeze: " + proto + " dedupe=" + deduped + " truncate=" + truncated
       + " imgDedupe=" + imgDeduped + " historyImages=" + historyImages + " historyTrim=" + (trimmed ? 1 : 0)
       + " snapshotFold=" + folded + " structured=" + (structured ? 1 : 0) + " inputPrune=" + inputPruned
-      + " historyPrune=" + pruned.length);
+      + " historyPrune=" + pruned.length
+      + " rows=" + workRows.length + " protectedThrough=" + (guard ? guard.protectedThroughRow : -1)
+      + " hasRef=" + (guard && guard.hasReference ? 1 : 0));
     if (o.debug && opts.chunks) console.log("squeeze: chunks " + JSON.stringify({ ...opts.chunks.used,
       stopped: opts.chunks.stopped, accepted: opts.chunks.accepted, builtFields: opts.chunks.builtFields }));
     if (metricsOn) {
