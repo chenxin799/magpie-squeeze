@@ -386,7 +386,6 @@ test("scan and traversal budgets bound pruning", () => {
 });
 
 // ---------------------------------------------------------------------------
-<<<<<<< HEAD
 // One request, one image transaction. The history pass certifies the request with a bounded node
 // budget (MAX_NODES = 4096). A transcript with more content blocks than that used to make the history
 // pass return 0 silently, while the middleware still ran the current row's duplicate-image pass — so
@@ -514,7 +513,6 @@ test("a downstream traversal budget still bounds the pass without a request-wide
   const full = {};
   assert.equal(replaceHistoryImages(ample, "gemini", KEEP_ONE, undefined, full), 1);
   assert.equal(full.failed, undefined);
-=======
 // The scan budget must be spent oldest-first so a stateless client that re-sends
 // its whole transcript cannot make a previously replaced image revert. Before the
 // fix `scanMax` was one per-request char budget spent newest-first, so every newly
@@ -618,5 +616,4 @@ test("oldest-first keeps the per-request scanMax cap: a tiny budget still bounds
   const replaced = history.filter((s) => !original.has(s)).length;
   assert.equal(replaced, 1,
     `scanMax=10000 touches exactly one 8000-char payload, got ${replaced} of ${history.length}`);
->>>>>>> 12a6435 (fix(0.5.0): spend history-image scan budget oldest-first to stop image rebound)
 });

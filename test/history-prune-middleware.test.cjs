@@ -8,8 +8,12 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const MW = path.resolve(__dirname, "..", "squeeze.middleware.js");
-let onRequest;
-test.before(async () => { ({ onRequest } = await import(pathToFileURL(MW).href)); });
+const PRUNE = path.resolve(__dirname, "..", "squeeze.prune.js");
+let onRequest, preparePrune;
+test.before(async () => {
+  ({ onRequest } = await import(pathToFileURL(MW).href));
+  ({ preparePrune } = await import(pathToFileURL(PRUNE).href));
+});
 
 const clone = (v) => JSON.parse(JSON.stringify(v));
 const wire = (v) => JSON.stringify(v);
