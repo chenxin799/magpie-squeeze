@@ -184,6 +184,16 @@ test("purgeErrors: a failed Write input is purged only after >= errorTurnDelay (
   assert.equal(pruneToolInputs(at4, "anthropic", {}, null), 1, "4 turns: purged");
   assert.match(at4.messages[1].content[0].input.content, MARK_ERR);
   assert.equal(at4.messages[1].content[0].input.file_path, "/a.js", "path key preserved");
+
+  // Later turns must keep the exact same marker string so upstream prefix caches are preserved.
+  const at5 = errorFixture(5);
+  const at7 = errorFixture(7);
+  assert.equal(pruneToolInputs(at5, "anthropic", {}, null), 1);
+  assert.equal(pruneToolInputs(at7, "anthropic", {}, null), 1);
+  assert.equal(at5.messages[1].content[0].input.content, at4.messages[1].content[0].input.content,
+    "marker stays byte-identical on turn N+1");
+  assert.equal(at7.messages[1].content[0].input.content, at4.messages[1].content[0].input.content,
+    "marker stays byte-identical on turn N+3");
 });
 
 test("purgeErrors: the error tool_result itself stays verbatim", () => {

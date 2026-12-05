@@ -511,8 +511,10 @@ export function pruneToolInputs(body, proto, options, guard) {
       // turnsAfter = 失败调用之后、当前轮之前共有几个模型轮。
       const turnsAfter = starts.filter((s) => s > call.row && s < currentStart).length;
       if (turnsAfter < opts.errorTurnDelay) continue;
+      // Use the threshold (`opts.errorTurnDelay`), not the live `turnsAfter` distance, so the rewritten
+      // historic marker stays byte-identical on all later turns and preserves upstream prefix caching.
       const makeMarker = (len) => "[input pruned: " + len + " chars of failed \""
-        + ascii(String(call.name)) + "\" purged after " + turnsAfter + " turns]";
+        + ascii(String(call.name)) + "\" purged after " + opts.errorTurnDelay + " turns]";
       // 不修改调用对应的错误结果；只清调用入参。
       const n = pruneCall(call, makeMarker, opts, guard);
       if (n > 0) pruned += n;
