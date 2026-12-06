@@ -59,7 +59,6 @@
     "middleware": "./squeeze.middleware.js",
     "hooks": "./squeeze.hooks.js",
     "options": {
-      "gatewayTimeoutMs": 3000,
       "maxEdge": 1568,
       "quality": 82,
       "minBytes": 65536,
@@ -92,6 +91,8 @@
       "summarize": false,
       "preset": "default",
       "slimOnArrival": true,
+      "snapshotFold": true,
+      "inputPrune": true,
       "egressGate": false
     },
     "summary": {
