@@ -82,6 +82,17 @@ export function isProseError(text) {
   return PROSE_ERROR_FIRST_LINE.some((re) => re.test(firstLine));
 }
 
+// Whether a chat row is a tool RESULT row. OpenAI's legacy shape spells it `role:"function"`, and
+// the result's text and call id sit directly on the row (content / name), exactly as a `role:"tool"`
+// row carries content / tool_call_id — so both are the same kind of row for every reader here
+// (visitText's tool flag, the recall enumerator's pairing, the summary's error check, prune's
+// pairing). A `role:"function"` row with no content is not a result and is left alone.
+export function isChatResultRow(row) {
+  if (!row || typeof row !== "object") return false;
+  if (row.role === "tool") return true;
+  return row.role === "function" && typeof row.content === "string";
+}
+
 // 历史和本轮用同一规则枚举文本，保留签名块、错误与结构化元数据。
 export function visitText(item, proto, steps, emit) {
   // Charge each field as it is enumerated so a caller can bound the whole pass by the shared budget;

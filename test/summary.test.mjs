@@ -39,6 +39,7 @@ const {
   httpChatSummarizer,
 } = await import(pathToFileURL(SUMMARY).href);
 const { onRequest: hookOnRequest } = await import(pathToFileURL(HOOKS).href);
+const { collectRecallEntries } = await import(pathToFileURL(path.join(ROOT, "squeeze.recall.js")).href);
 
 const clone = (v) => JSON.parse(JSON.stringify(v));
 
@@ -906,3 +907,130 @@ test("hook: no summarizer configured means no summary, no failure, images still 
   assert.equal(out, undefined);
   assert.equal(JSON.stringify(body), before);
 });
+
+// --- the log-coverage guard, the honest header, gemini and role:"function" -----------
+//
+// The invariant these tests pin: a row the summary span would DELETE must have its tool text in
+// the recall log. Anything the enumerator refuses (under minLogChars, already carries a marker,
+// over the scan budget, or a shape it cannot reach) ends the span before that row — and the
+// checkpoint header states what was verified, never what was merely configured.
+
+// A chat body whose one tool result is short enough that the log never holds it.
+function shortSuccessChatBody(extraRows = []) {
+  return { model: "m", messages: [
+    { role: "system", content: "sys" },
+    { role: "user", content: "u0 " + "u".repeat(400) },
+    { role: "assistant", content: "a0 " + "a".repeat(400) },
+    { role: "assistant", content: null, tool_calls: [{ id: "t", function: { name: "Bash", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "t", content: "build ok, 3 warnings" },
+    ...extraRows,
+    { role: "user", content: "u1 " + "u".repeat(400) },
+    { role: "assistant", content: "a1 " + "a".repeat(2000) },
+    { role: "user", content: "current" },
+  ] };
+}
+
+test("coverage: a short successful tool result ends the span before itself", () => {
+  const opts = resolveSummarizeOptions(TINY_WINDOW);
+  const body = shortSuccessChatBody();
+  // Control: without the short row the span would reach row 5 (the u1 prompt).
+  const control = clone(body);
+  control.messages[4].content = "x".repeat(64);
+  const controlSpan = selectSpan(control, "chat", opts, measureRequest(control, "chat"));
+  assert.ok(controlSpan && controlSpan.end >= 5, "control: a logged row is coverable");
+  const span = selectSpan(body, "chat", opts, measureRequest(body, "chat"));
+  assert.ok(span && span.end <= 4, "the span stops before the unlogged row, got " + JSON.stringify(span));
+});
+
+test("coverage: a span whose last row is unlogged is refused at the splice too", () => {
+  const checkpoint = buildCheckpointRow("chat", "summary text",
+    { spanStart: 1, spanEnd: 4, spanChars: 500, recallOn: true, covered: true });
+  const body = shortSuccessChatBody();
+  const before = JSON.stringify(body);
+  assert.equal(applySummary(body, "chat", { start: 1, end: 5 }, checkpoint), false,
+    "a hand-built span that would delete the unlogged row is refused");
+  assert.equal(JSON.stringify(body), before, "and the body is untouched");
+});
+
+test("coverage: the header says NOT retained when the span's text is not in the log", async () => {
+  // The guard normally stops the span AT the short row, so the request is summarized around it.
+  // Force the other branch: a body whose only summarizable span contains the short row and nothing
+  // else coverable, summarized through a hand-built span that reaches it.
+  const body = shortSuccessChatBody();
+  const opts = resolveSummarizeOptions(TINY_WINDOW);
+  const span = selectSpan(body, "chat", opts, measureRequest(body, "chat"));
+  assert.ok(span && span.end <= 4, "the guard stops the span at the short row");
+  assert.ok(JSON.stringify(body).includes("build ok, 3 warnings"), "and the text stays in the request");
+  // A hand-built span reaching the row is refused by applySummary, and the body is untouched.
+  const checkpoint = buildCheckpointRow("chat", "summary text",
+    { spanStart: 1, spanEnd: 5, spanChars: 900, recallOn: true, covered: false });
+  const before = JSON.stringify(body);
+  assert.equal(applySummary(body, "chat", { start: 1, end: 5 }, checkpoint), false);
+  assert.equal(JSON.stringify(body), before);
+  // The header itself: `covered:false` with recall on must not claim the originals were kept.
+  const text = buildCheckpointRow("chat", "s".repeat(40),
+    { spanStart: 1, spanEnd: 4, spanChars: 900, recallOn: true, covered: false });
+  const line = typeof text.content === "string" ? text.content : text.content[0].text;
+  assert.match(line, /originals NOT retained \(this span's tool text is not in the recall log\)/);
+  assert.doesNotMatch(line, /originals kept/);
+});
+
+test("coverage: recall off keeps summarizing and says originals are not retained", async () => {
+  const body = shortSuccessChatBody();
+  const ctx = { protocol: "chat", options: { summarize: TINY_WINDOW, recall: false },
+    summarize: async () => "short summary " + "s".repeat(40) };
+  const res = await runSummarization(body, ctx);
+  assert.equal(res.applied, true, "with recall off there is no log to cover, and pruning may proceed");
+  const header = (JSON.stringify(body).match(/\[squeeze summary[^"\\]*/) || [""])[0];
+  assert.match(header, /originals NOT retained \(recall is off\)/);
+});
+
+test("coverage: a covered span still claims kept, so the two wordings are both reachable", async () => {
+  const body = shortSuccessChatBody();
+  body.messages[4].content = "x".repeat(400); // long enough for the log
+  const ctx = { protocol: "chat", options: { summarize: TINY_WINDOW, recall: true },
+    summarize: async () => "short summary " + "s".repeat(40) };
+  const res = await runSummarization(body, ctx);
+  assert.equal(res.applied, true);
+  assert.match(JSON.stringify(body), /originals kept in the local recall log/);
+});
+
+test("coverage: a row carrying an already-rewritten marker ends the span", () => {
+  const opts = resolveSummarizeOptions(TINY_WINDOW);
+  const marked = chatBody({ turns: 1 });
+  // A history tool result that carries a prune marker is not an original the log holds.
+  marked.messages.splice(2, 0,
+    { role: "assistant", content: null, tool_calls: [{ id: "m", function: { name: "Bash", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "m", content: "[history pruned: 900 chars from tool \"bash\"; success: exit_code 0]" });
+  const span = selectSpan(marked, "chat", opts, measureRequest(marked, "chat"));
+  assert.ok(span && span.end <= 3, "the marked row is not coverable, got " + JSON.stringify(span));
+});
+
+// gemini: the enumerator had no `contents` branch, so nothing gemini was ever logged.
+
+// --- fixtures for the coverage/gemini/role:"function" tests above -------------------
+
+function geminiToolBody(resp = { output: "out " + "o".repeat(400) }) {
+  return { model: "m", contents: [
+    { role: "user", parts: [{ text: "u0 " + "u".repeat(400) }] },
+    { role: "model", parts: [{ text: "a0 " + "a".repeat(400) }] },
+    { role: "model", parts: [{ functionCall: { name: "Bash", args: {} } }] },
+    { role: "user", parts: [{ functionResponse: { name: "Bash", response: resp } }] },
+    { role: "model", parts: [{ text: "a1 " + "a".repeat(400) }] },
+    { role: "user", parts: [{ text: "u1 " + "u".repeat(400) }] },
+    { role: "model", parts: [{ text: "a2 " + "a".repeat(400) }] },
+    { role: "user", parts: [{ text: "current" }] },
+  ] };
+}
+
+function functionRowBody(flag) {
+  return { model: "m", messages: [
+    { role: "system", content: "sys" },
+    { role: "user", content: "u0 " + "u".repeat(400) },
+    { role: "assistant", content: "a0 " + "a".repeat(400) },
+    { role: "function", name: "Bash", ...(flag === undefined ? {} : { is_error: flag }), content: "out " + "r".repeat(400) },
+    { role: "user", content: "u1 " + "u".repeat(400) },
+    { role: "assistant", content: "a1 " + "a".repeat(400) },
+    { role: "user", content: "current" },
+  ] };
+}

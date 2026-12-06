@@ -40,8 +40,8 @@
 // runtime capability it needs is setTimeout, for the summarizer deadline — it never runs
 // in moejs (the middleware is sync and never imports it).
 
-import { cloneBody, signed, visitText } from "./squeeze.text.js";
-import { labelFor, resolveRecallOptions } from "./squeeze.recall.js";
+import { cloneBody, isChatResultRow, signed, visitText } from "./squeeze.text.js";
+import { labelFor, resolveRecallOptions, spanRecallCoverage } from "./squeeze.recall.js";
 
 export const SUMMARY_MARKER = "[squeeze summary";
 export const SUMMARY_EMPTY = "EMPTY";
@@ -353,6 +353,15 @@ export function selectSpan(body, proto, opts, measure) {
   for (let i = start; i < end; i++) {
     if (rowHasErrorResult(rows[i], proto)) { end = i; break; }
   }
+  // The same rule, applied to the LOG rather than to a second opinion about it: a row whose tool
+  // text the enumerator did not accept (under minLogChars, already marked, over the scan budget, or
+  // a shape the enumerator cannot reach) is text the log does not hold. The span ends before it.
+  if (end > start) {
+    const coverage = spanRecallCoverage(body, proto, { recall: true }, { start, end });
+    if (!coverage.ok && Number.isSafeInteger(coverage.row) && coverage.row < end) {
+      end = Math.max(start, coverage.row);
+    }
+  }
   if (end <= start) return null;
   let spanChars = 0;
   for (let i = start; i < end; i++) spanChars += m.rowChars[i] || 0;
@@ -396,10 +405,17 @@ export function buildPromptWithLimit(body, proto, maxSummaryChars) {
   return promptBody;
 }
 
+// The header states what was VERIFIED, not what was configured. `recallOn` alone used to decide
+// the wording, so a request with recall on but a span row the log never held printed "originals
+// kept in the local recall log" over a deletion nothing could undo. `covered` is the answer from
+// spanRecallCoverage for the span actually spliced: only that earns "kept".
 export function buildCheckpointText(summaryText, info) {
-  const kept = info && info.recallOn
+  const covered = info && info.covered === true;
+  const kept = covered
     ? "originals kept in the local recall log"
-    : "originals NOT retained (recall is off)";
+    : info && info.recallOn === false
+      ? "originals NOT retained (recall is off)"
+      : "originals NOT retained (this span's tool text is not in the recall log)";
   const start = info && Number.isSafeInteger(info.spanStart) ? info.spanStart : 0;
   return SUMMARY_MARKER + ": rows " + start + ".." + (info.spanEnd - 1) + " replaced ("
     + info.spanChars + " chars -> " + summaryText.length + " chars); " + kept
@@ -439,6 +455,7 @@ export function applySummary(body, proto, span, checkpoint) {
     if (isProtectedRow(rows[i], proto)) return false;
     if (rowHasErrorResult(rows[i], proto)) return false;
   }
+  if (!spanRecallCoverage(body, proto, { recall: true }, span).ok) return false;
   rows.splice(span.start, span.end - span.start, checkpoint);
   return true;
 }
@@ -572,8 +589,14 @@ export async function runSummarization(body, ctx) {
     if (!check.ok) return fail("invalid-summary", { gates, span, detail: check.reason });
     const summaryText = check.text;
     const recallOn = resolveRecallOptions(ctx.options && ctx.options.recall).enabled;
+    // A span the log does not cover can only be spliced with an honest "NOT retained" header.
+    // selectSpan already stops at the first uncovered row, so this is normally true; it is
+    // computed here because the header must describe THIS span, not the intent to log. With recall
+    // off nothing was logged at all, so "kept" would be false however the span looks.
+    const covered = recallOn
+      && spanRecallCoverage(body, ctx.protocol, { recall: true }, span).ok;
     const checkpoint = buildCheckpointRow(ctx.protocol, summaryText,
-      { spanStart: span.start, spanEnd: span.end, spanChars: span.spanChars, recallOn });
+      { spanStart: span.start, spanEnd: span.end, spanChars: span.spanChars, recallOn, covered });
     // The char comparison above is not the decision that matters: what goes out is the checkpoint
     // ROW (a marker header plus the summary, escaped again inside the JSON), and what it replaces
     // is the span's rows as they are serialized now. Near `minSpanChars` the header alone can

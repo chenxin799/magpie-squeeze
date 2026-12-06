@@ -13,7 +13,7 @@
 // re-parse into fresh objects).
 
 import { hasRewriteMarker } from "./squeeze.chunks.js";
-import { utf8Bytes, visitText } from "./squeeze.text.js";
+import { isChatResultRow, utf8Bytes, visitText } from "./squeeze.text.js";
 
 export const RECALL_TOKEN_RE = / \[recall: ([^\]\s]+)\]/;
 export const RECALL_LABEL_RE = /^[A-Za-z0-9._\-/:]+#[0-9a-f]{16}$/;
@@ -300,33 +300,49 @@ function walkArgs(args, emit, seen) {
 }
 
 export function collectRecallEntries(body, proto, options) {
+  return collectEntries(body, proto, options).entries;
+}
+
+// The same walk, returning every row it could NOT log. `rejected` carries, per row, why a field
+// did not become an entry (short / marker / budget); a tool-result row with no entry at all is
+// reported by the rows check. The summary's span guard calls this so "is this row's text in the
+// log?" is answered by the enumerator itself, never by a second rule that could drift from it.
+function collectEntries(body, proto, options) {
   const opts = resolveRecallOptions(options && options.recall);
   const rows = rowsOf(body, proto);
   const entries = [];
-  if (!rows) return entries;
+  const rejected = [];
+  const rowState = [];
+  const reject = (row, why) => {
+    if (row == null || row < 0) return;
+    if (rowState[row] !== "missing") rejected.push({ row, why });
+    rowState[row] = "missing";
+  };
+  if (!rows) return { rows: [], entries, rowState, rejected };
   let budget = opts.maxScanChars;
   const seen = new Set();
   const seenFields = new Map(); // obj -> Set<key>: the Gemini direct walk can re-emit a field visitText already covered
-  const push = (obj, key, text, hint, jsonParsed) => {
+  const push = (obj, key, text, hint, jsonParsed, row) => {
     if (typeof text !== "string") return;
-    if (text.length < opts.minLogChars) return;
-    if (budget <= 0) return;
+    if (text.length < opts.minLogChars) { reject(row, "short"); return; }
+    if (budget <= 0) { reject(row, "budget"); return; }
     budget -= text.length;
-    if (budget < 0) return;
-    if (hasRewriteMarker(text)) return; // already rewritten upstream: not an original
+    if (budget < 0) { reject(row, "budget"); return; }
+    if (hasRewriteMarker(text)) { reject(row, "marker"); return; } // already rewritten upstream: not an original
     // hasRewriteMarker does not cover the historyPrune marker family (that family is pinned by
     // the preflight instead); a pruned field is equally not an original.
-    if (text.includes("[history pruned:")) return;
-    if (text.includes("[recall:")) return;
+    if (text.includes("[history pruned:")) { reject(row, "marker"); return; }
+    if (text.includes("[recall:")) { reject(row, "marker"); return; }
     if (obj && key != null) {
       let keys = seenFields.get(obj);
       if (!keys) { keys = new Set(); seenFields.set(obj, keys); }
-      if (keys.has(key)) return;
+      if (keys.has(key)) return; // the same field seen twice in one walk: not a failure
       keys.add(key);
     }
     entries.push({
       obj: jsonParsed ? null : obj,
       key: jsonParsed ? null : key,
+      row,
       text,
       tool: hint.tool,
       path: hint.path,
@@ -346,7 +362,7 @@ export function collectRecallEntries(body, proto, options) {
     const hint = hintFromArgs(call && call.name, call && call.args);
     visitText(row, proto, { left: Math.max(1, budget) }, (obj, key, isTool) => {
       if (!isTool) return;
-      push(obj, key, obj[key], hint, false);
+      push(obj, key, obj[key], hint, false, i);
     });
     // Gemini function responses carry arbitrary string fields; visitText only visits a single
     // "text" key, so walk them directly here (mirrors cutGeminiFunctionResponse).
@@ -357,7 +373,7 @@ export function collectRecallEntries(body, proto, options) {
         if (!fr || typeof fr !== "object" || !fr.response || typeof fr.response !== "object") continue;
         if (fr.response.error != null) continue;
         for (const k of Object.keys(fr.response)) {
-          if (typeof fr.response[k] === "string") push(fr.response, k, fr.response[k], hint, false);
+          if (typeof fr.response[k] === "string") push(fr.response, k, fr.response[k], hint, false, i);
         }
       }
     }
@@ -382,7 +398,57 @@ export function collectRecallEntries(body, proto, options) {
       walkArgs(args, (obj, key, text) => push(obj, key, text, hint, jsonParsed), new Set());
     }
   }
-  return entries;
+  return { rows, entries, rowState, rejected };
+}
+
+// Whether a summary span may be spliced: every row in [start, end) whose text the hook enumerates
+// must have had EVERY enumerable field accepted by the enumerator. A row that contributes a field
+// the enumerator refused (under minLogChars, skipped as already-rewritten, over the scan budget)
+// or a tool-result row it could not reach at all is text the log does not hold, so deleting the
+// row would be a loss the checkpoint's header would then deny. Answered by the same walk the hook
+// logs with, so "logged" and "coverable" are one rule.
+//
+// Rows that contribute no enumerable text (a plain user prompt, an assistant's prose) are not
+// affected: the enumerator only ever speaks about tool text, and prose is what a summary is FOR.
+// Returns { ok, row, why }, `row` being the first offending row (or null).
+export function spanRecallCoverage(body, proto, options, span) {
+  if (!span || !Number.isSafeInteger(span.start) || !Number.isSafeInteger(span.end)) {
+    return { ok: false, row: null };
+  }
+  const walk = collectEntries(body, proto, options);
+  const rows = walk.rows;
+  for (const rej of walk.rejected) {
+    if (rej.row >= span.start && rej.row < span.end) return { ok: false, row: rej.row, why: rej.why };
+  }
+  // A tool-result row inside the span that contributed no entry at all (nothing enumerable was
+  // reached for it) is the same loss: the row's own text is not in the log.
+  const rowsWithEntry = new Set(walk.entries.map((e) => e.row));
+  for (let i = span.start; i < span.end && i < rows.length; i++) {
+    const row = rows[i];
+    if (!row || typeof row !== "object") continue;
+    if (!rowCarriesToolText(row, proto)) continue;
+    if (!rowsWithEntry.has(i)) return { ok: false, row: i, why: "unlogged" };
+  }
+  return { ok: true, row: null };
+}
+
+// Whether a row must be treated as tool text the log has to hold, by the shape rules visitText
+// enumerates with. Only such a row can be "text the log must hold"; everything else is prose.
+function rowCarriesToolText(row, proto) {
+  if (proto === "gemini") {
+    if (!Array.isArray(row.parts)) return false;
+    return row.parts.some((p) => p && typeof p === "object"
+      && (p.functionResponse != null || p.function_response != null));
+  }
+  if (proto === "anthropic") {
+    if (!Array.isArray(row.content)) return false;
+    return row.content.some((b) => b && typeof b === "object" && b.type === "tool_result");
+  }
+  if (proto === "responses") {
+    return row.type === "function_call_output" || row.type === "custom_tool_call_output";
+  }
+  if (proto === "chat") return isChatResultRow(row);
+  return false;
 }
 
 // Map<obj, Map<key, label>> for the middleware stages: a stage that replaces body field
