@@ -109,6 +109,16 @@ function rowRole(row, proto) {
   return typeof row.role === "string" ? row.role : null;
 }
 
+// System-like instruction rows: `system` on every protocol, plus `developer`, which some
+// providers treat as system-like instructions (chat/responses). Both are fixed overhead
+// that no summary may delete, move, or count as compactable context — treat them
+// identically everywhere in the summary path (span start/cap, the protected-only-span
+// rule, and the applySummary guard below).
+function isProtectedRow(row, proto) {
+  const role = rowRole(row, proto);
+  return role === "system" || role === "developer";
+}
+
 function isUserRow(row, proto) {
   if (rowRole(row, proto) !== "user") return false;
   // A tool-result row is not a turn boundary: in anthropic it carries role "user" with a
@@ -196,8 +206,8 @@ function rowHasSigned(row, proto) {
   return false;
 }
 
-// Measure the live request: context chars (all message text except the system row, which
-// is fixed overhead and never compactable), split into prose (user/assistant text) and
+// Measure the live request: context chars (all message text except system/developer rows,
+// which are fixed overhead and never compactable), split into prose (user/assistant text) and
 // tool-result text. visitText already skips signed blocks and anthropic error results, so
 // the measure is an estimate — documented, and the gates only use it to decide whether to
 // spend a model call, never to rewrite anything.
@@ -209,7 +219,7 @@ export function measureRequest(body, proto) {
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
     let prose = 0, tool = 0;
-    if (rowRole(row, proto) !== "system") {
+    if (!isProtectedRow(row, proto)) {
       visitText(row, proto, { left: 1000000 }, (obj, key, isTool) => {
         const n = typeof obj[key] === "string" ? obj[key].length : 0;
         if (isTool) tool += n; else prose += n;
@@ -247,27 +257,37 @@ export function evaluateGates(body, proto, opts) {
   };
 }
 
-// The span is the oldest history: rows [0, end). The retained tail starts at the turn
+// The span is the oldest history: rows [start, end). The retained tail starts at the turn
 // boundary that begins the retainTurns-th-from-last turn (retainTurns=1 keeps the last
-// complete turn + the current turn). The span stops before the first existing summary
-// checkpoint (never summarize a summary) and before the first signed row (never replace
-// protected content). Returns null when there is nothing safe and large enough to summarize.
+// complete turn + the current turn). The span starts AFTER any leading system/developer rows and
+// stops before the first existing summary checkpoint (never summarize a summary), before
+// the first signed row (never replace protected content), and before any system/developer row
+// anywhere in the candidate span — for the chat protocol the system prompt is
+// messages[0], so a span starting at row 0 would delete it; anthropic / responses /
+// gemini keep system in a separate field, but a role:"system" or role:"developer" row is
+// protected on every protocol. Returns null when there is nothing safe and large enough to
+// summarize — including when the only candidate span would consist of system/developer rows.
 export function selectSpan(body, proto, opts, measure) {
   const m = measure || measureRequest(body, proto);
   const rows = m.rows;
   if (!rows || !rows.length) return null;
+  let start = 0;
+  while (start < rows.length && isProtectedRow(rows[start], proto)) start++;
   const boundaries = m.boundaries;
   if (boundaries.length <= opts.retainTurns) return null;
   let end = boundaries[boundaries.length - 1 - opts.retainTurns];
   if (m.firstCheckpointRow >= 0) end = Math.min(end, m.firstCheckpointRow);
-  for (let i = 0; i < end; i++) {
+  for (let i = start; i < end; i++) {
     if (rowHasSigned(rows[i], proto)) { end = i; break; }
   }
-  if (end <= 0) return null;
+  for (let i = start; i < end; i++) {
+    if (isProtectedRow(rows[i], proto)) { end = i; break; }
+  }
+  if (end <= start) return null;
   let spanChars = 0;
-  for (let i = 0; i < end; i++) spanChars += m.rowChars[i] || 0;
+  for (let i = start; i < end; i++) spanChars += m.rowChars[i] || 0;
   if (spanChars < opts.minSpanChars) return null;
-  return { start: 0, end, spanChars };
+  return { start, end, spanChars };
 }
 
 // ---------------------------------------------------------------------------
@@ -310,7 +330,8 @@ export function buildCheckpointText(summaryText, info) {
   const kept = info && info.recallOn
     ? "originals kept in the local recall log"
     : "originals NOT retained (recall is off)";
-  return SUMMARY_MARKER + ": rows 0.." + (info.spanEnd - 1) + " replaced ("
+  const start = info && Number.isSafeInteger(info.spanStart) ? info.spanStart : 0;
+  return SUMMARY_MARKER + ": rows " + start + ".." + (info.spanEnd - 1) + " replaced ("
     + info.spanChars + " chars -> " + summaryText.length + " chars); " + kept
     + "; load-bearing claims in the summary carry their [source: ...]]\n\n" + summaryText;
 }
@@ -331,13 +352,20 @@ export function validateSummary(text, spanChars, opts) {
   return { ok: true, text: trimmed };
 }
 
-// The transaction unit: one splice replaces the whole span with the single checkpoint row.
+// The transaction unit: one splice replaces the span with the single checkpoint row.
 // Nothing before this point has touched the live body, so a failure anywhere above leaves
-// the request byte-identical.
-export function applySummary(body, proto, spanEnd, checkpoint) {
+// the request byte-identical. The splice starts at span.start — after any leading
+// system/developer rows — and this function itself refuses a span containing a system or
+// developer row, so no caller can delete a system prompt or developer instructions
+// through it even with a hand-built span.
+export function applySummary(body, proto, span, checkpoint) {
   const rows = rowsOf(body, proto);
-  if (!rows || spanEnd <= 0 || spanEnd > rows.length) return false;
-  rows.splice(0, spanEnd, checkpoint);
+  if (!rows || !span || !Number.isSafeInteger(span.start) || !Number.isSafeInteger(span.end)
+    || span.start < 0 || span.end <= span.start || span.end > rows.length) return false;
+  for (let i = span.start; i < span.end; i++) {
+    if (isProtectedRow(rows[i], proto)) return false;
+  }
+  rows.splice(span.start, span.end - span.start, checkpoint);
   return true;
 }
 
@@ -471,15 +499,16 @@ export async function runSummarization(body, ctx) {
     const summaryText = check.text;
     const recallOn = resolveRecallOptions(ctx.options && ctx.options.recall).enabled;
     const checkpoint = buildCheckpointRow(ctx.protocol, summaryText,
-      { spanEnd: span.end, spanChars: span.spanChars, recallOn });
-    if (!applySummary(body, ctx.protocol, span.end, checkpoint)) {
+      { spanStart: span.start, spanEnd: span.end, spanChars: span.spanChars, recallOn });
+    if (!applySummary(body, ctx.protocol, span, checkpoint)) {
       return fail("apply-failed", { gates, span });
     }
     return {
       applied: true,
       reason: "ok",
       savedChars: span.spanChars - summaryText.length,
-      spanRows: span.end,
+      spanStart: span.start,
+      spanRows: span.end - span.start,
       spanChars: span.spanChars,
       summaryChars: summaryText.length,
       summaryText,

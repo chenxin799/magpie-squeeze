@@ -44,18 +44,38 @@
 //   retainToolChars = max(0, retainChars - (measuredChars - toolTextChars))
 // i.e. the prunable (tool-result) share of the retain budget, after the
 // non-tool share (system, prose, JSON overhead) that no stage can prune.
+// Both inputs to that subtraction are chars: measuredChars is the UTF-16
+// length of the body (see estimateJsonChars) and toolTextChars is the UTF-16
+// length of the tool-result text (collectResults.totalChars). The old code
+// passed collectResults.totalBytes (UTF-8 bytes) in the chars slot instead —
+// identical for ASCII, up to 3x too large for CJK — so nonTool was
+// understated and the retain overstated. The char-denominated retain is then
+// converted back to bytes at the planPrune boundary, explicitly:
+//   retainToolBytes = retainToolChars x (toolTextBytes / toolTextChars)
+// (ratio 1 for ASCII; the ratio is the measured bytes/chars ratio of this
+// request's tool text, so the conversion is content-aware, not a constant).
 // When the gate fires, the effective prune value becomes
-//   triggerBytes = min(configuredTrigger, max(1024, retainToolChars))
-//   targetBytes  = min(configuredTarget, retainToolChars)
+//   triggerBytes = min(configuredTrigger, max(1024, retainToolBytes))
+//   targetBytes  = min(configuredTarget, retainToolBytes)
 //   batchBytes   = the configured batch size, preserved explicitly
 // so the cache-aligned batches keep their settled-prefix property (a
-// recomputed batchBytes of 1 would destroy batch alignment). When
-// retainToolChars >= the configured trigger, the normal compaction already
+// recomputed batchBytes of 1 would destroy batch alignment). The target is
+// capped by the CONFIGURED target: the gate may only make compaction at
+// least as aggressive as configured, never weaker — an earlier version set
+// targetBytes = min(trigger, retainTool), which raised the target above the
+// configured value whenever the retain sat between target and trigger. When
+// retainToolBytes >= the configured trigger, the normal compaction already
 // goes below the retain floor and the prune value is left unchanged.
 // When the non-tool share alone exceeds the retain budget (retainToolChars 0)
 // the gate prunes everything prunable and still cannot reach the retain —
 // that is a host/system-prompt problem, not a prune problem; the request is
 // still sent (fail-closed, never dropped, never looped).
+//
+// Known limit, unchanged by the unit fix: estimateJsonChars counts UTF-16
+// length, a lower bound for non-ASCII wire bytes, so on CJK-heavy requests
+// the projection is low and the gate may fire late. The conversion above
+// only makes the compaction target consistent once the gate HAS fired; it
+// does not remove the late-firing risk.
 //
 // Fail-closed rules:
 //   - Unmeasurable request (estimate returns 0, tool-text walk throws) ->
@@ -148,10 +168,12 @@ export function egressRetainChars(opts) {
 
 // Evaluate the gate against a measured request. `measuredChars` is the
 // estimated wire chars of the body as received (0 = unmeasurable);
-// `toolTextChars` is the UTF-8 bytes of tool-result text in the pristine body
-// (null = the walk failed). `lastPromptTokens` is the optional usage anchor
+// `toolTextChars` is the UTF-16 length (chars) of tool-result text in the
+// pristine body and `toolTextBytes` its UTF-8 byte length (null = the walk
+// failed, or the caller only measured chars — the byte conversion then falls
+// back to a 1:1 ratio). `lastPromptTokens` is the optional usage anchor
 // (null when no host supplies one — the normal case today).
-export function evaluateEgressGate({ measuredChars, toolTextChars, lastPromptTokens, options }) {
+export function evaluateEgressGate({ measuredChars, toolTextChars, toolTextBytes, lastPromptTokens, options }) {
   const opts = resolveEgressOptions(options);
   const base = {
     enabled: opts.enabled,
@@ -163,8 +185,10 @@ export function evaluateEgressGate({ measuredChars, toolTextChars, lastPromptTok
     projectedChars: 0,
     anchorChars: null,
     toolTextChars: typeof toolTextChars === "number" && Number.isFinite(toolTextChars) ? toolTextChars : null,
+    toolTextBytes: typeof toolTextBytes === "number" && Number.isFinite(toolTextBytes) ? toolTextBytes : null,
     nonToolChars: null,
     retainToolChars: null,
+    retainToolBytes: null,
   };
   if (!opts.enabled) return base;
   const measured = typeof measuredChars === "number" && Number.isFinite(measuredChars) ? Math.max(0, Math.round(measuredChars)) : 0;
@@ -178,7 +202,15 @@ export function evaluateEgressGate({ measuredChars, toolTextChars, lastPromptTok
   if (out.toolTextChars == null) return { ...out, reason: "no-tool-text" };
   const nonTool = Math.max(0, measured - out.toolTextChars);
   const retainTool = Math.max(0, out.retainChars - nonTool);
-  return { ...out, fired: true, reason: "fired", nonToolChars: nonTool, retainToolChars: retainTool };
+  // Explicit chars -> bytes conversion at the planPrune boundary: the byte
+  // budget for the retained tool text is the char budget scaled by this
+  // request's measured bytes/chars ratio. ASCII ratio 1 leaves every number
+  // unchanged; without a byte count the ratio is unknown and 1 is assumed.
+  const ratio = out.toolTextChars > 0 && out.toolTextBytes != null
+    ? Math.max(0, out.toolTextBytes / out.toolTextChars) : 1;
+  const retainToolBytes = Math.max(0, Math.round(retainTool * ratio));
+  return { ...out, fired: true, reason: "fired", nonToolChars: nonTool,
+    retainToolChars: retainTool, retainToolBytes };
 }
 
 // The configured historyPrune trigger/target/batch, with the same defaults and
@@ -196,14 +228,24 @@ function configuredPrune(pruneValue) {
 // the input unchanged when the gate did not fire, when the retain floor is
 // already met by the configured trigger, or when the gate carries no retain
 // conversion. Otherwise lowers trigger/target to the retain floor while
-// preserving the configured batch size explicitly.
+// preserving the configured batch size explicitly. The trigger/target are
+// planPrune's BYTE-denominated values, so the retain used here is
+// retainToolBytes (chars converted at the boundary in evaluateEgressGate),
+// falling back to retainToolChars when no byte count was supplied — the
+// documented formulas, implemented literally:
+//   triggerBytes = min(configuredTrigger, max(1024, retainToolBytes))
+//   targetBytes  = min(configuredTarget, retainToolBytes)
+// The target is capped by the CONFIGURED target: the gate only ever makes
+// compaction at least as aggressive as configured, never weaker.
 export function gatePruneValue(pruneValue, gate) {
   if (!gate || !gate.fired || !Number.isFinite(gate.retainToolChars)) return pruneValue;
   const cfg = configuredPrune(pruneValue);
-  const retainTool = Math.max(0, Math.floor(gate.retainToolChars));
+  const retainBytes = Number.isFinite(gate.retainToolBytes)
+    ? gate.retainToolBytes : gate.retainToolChars;
+  const retainTool = Math.max(0, Math.floor(retainBytes));
   if (retainTool >= cfg.trigger) return pruneValue;
-  const trigger = Math.max(1024, retainTool);
-  const target = Math.min(trigger, retainTool);
+  const trigger = Math.min(cfg.trigger, Math.max(1024, retainTool));
+  const target = Math.min(cfg.target, retainTool);
   const batchBytes = cfg.batchBytes != null ? cfg.batchBytes : Math.max(1, cfg.trigger - cfg.target);
   const base = isRecord(pruneValue) ? { ...pruneValue } : {};
   return { ...base, triggerBytes: trigger, targetBytes: target, batchBytes };

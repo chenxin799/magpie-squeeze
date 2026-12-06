@@ -141,6 +141,69 @@ test("egress: gatePruneValue leaves the value alone unless the floor binds", () 
   assert.deepEqual(withProto.protocols, ["anthropic"]);
 });
 
+test("egress: targetBytes follows min(configuredTarget, retainTool) — the configured target is not dead", () => {
+  // Regression test for Victor's diagnosis: the old code computed
+  // target = min(trigger, retainTool), which always equals retainTool (the
+  // trigger is max(1024, retainTool)), so the documented
+  // min(configuredTarget, retainTool) was never implemented and the configured
+  // target option was effectively dead. Retain sits between the configured
+  // target (100,000) and trigger (200,000): window 1,000,000, retain 200,000;
+  // measured 900,000, tool text 850,000 chars -> non-tool 50,000, retainTool
+  // 150,000. The direction is retain-more (not data loss), but the docs
+  // did not match the code.
+  const gate = evaluateEgressGate({ measuredChars: 900000, toolTextChars: 850000,
+    options: { enabled: true, windowChars: 1000000 } });
+  assert.equal(gate.fired, true);
+  assert.equal(gate.retainToolChars, 150000);
+  assert.equal(gate.retainToolBytes, 150000); // no byte count supplied: 1:1 fallback
+  const adjusted = gatePruneValue(true, gate);
+  assert.equal(adjusted.triggerBytes, 150000);
+  assert.equal(adjusted.targetBytes, 100000); // configured target, not the retain
+  const explicit = gatePruneValue({ triggerBytes: 200000, targetBytes: 100000, batchBytes: 50000 }, gate);
+  assert.equal(explicit.triggerBytes, 150000);
+  assert.equal(explicit.targetBytes, 100000);
+  assert.equal(explicit.batchBytes, 50000);
+});
+
+test("egress: chars and bytes are not mixed — CJK tool text converts at the boundary", () => {
+  // Tool text is CJK: 800,000 chars, 2,400,000 UTF-8 bytes. The old code fed the
+  // byte count into the chars slot, understating non-tool text (900,000 -
+  // 2,400,000 clamped to 0) and overstating the retain; the gate then applied
+  // a char-denominated target as bytes. The gate is specified in chars
+  // throughout, so the retain converts back to bytes explicitly, at the
+  // planPrune boundary, using this request's measured bytes/chars ratio.
+  const gate = evaluateEgressGate({ measuredChars: 900000, toolTextChars: 800000,
+    toolTextBytes: 2400000, options: { enabled: true, windowChars: 1000000 } });
+  assert.equal(gate.fired, true);
+  assert.equal(gate.nonToolChars, 100000);
+  assert.equal(gate.retainToolChars, 100000);
+  assert.equal(gate.retainToolBytes, 300000); // 100,000 chars x 3 bytes/char
+  // The retain in bytes already exceeds the configured trigger, so the normal
+  // compaction goes lower and the value is left unchanged.
+  assert.equal(gatePruneValue(true, gate), true);
+  // Without a byte count the conversion falls back to 1:1 (old callers, tests).
+  const noBytes = evaluateEgressGate({ measuredChars: 900000, toolTextChars: 800000,
+    options: { enabled: true, windowChars: 1000000 } });
+  assert.equal(noBytes.retainToolBytes, 100000);
+});
+
+test("egress: collectResults reports tool text in both chars and bytes", async () => {
+  const { collectResults } = await import("../squeeze.prune.protocol.js");
+  const spend = () => {};
+  // CJK tool result: 3,000 chars, ~9,000 UTF-8 bytes. ASCII control: equal.
+  const cjk = "读文件内容".repeat(600); // 3,000 chars
+  const rows = [
+    { role: "assistant", content: [{ type: "tool_use", id: "c1", name: "Read", input: { path: "a.js" } }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "c1", content: cjk }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "c2", name: "Read", input: { path: "b.js" } }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "c2", content: "x".repeat(1000) }] },
+  ];
+  const { totalBytes, totalChars } = collectResults(rows, "anthropic", spend);
+  assert.equal(totalChars, 4000);
+  assert.ok(totalBytes > totalChars, "CJK bytes exceed chars");
+  assert.equal(totalBytes, Buffer.byteLength(cjk, "utf8") + 1000);
+});
+
 // --- middleware integration ------------------------------------------------
 
 // Distinct lines, no marker-like text, so no dedupe/fold fires on them.

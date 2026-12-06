@@ -6,7 +6,7 @@ import { ChunkSearch, hasRewriteMarker } from "./squeeze.chunks.js";
 import { preparePrune, planPrune, pruneEnabled, hasProtectedFields, isPinnedField, isProtectedObj, PRUNE_PASS } from "./squeeze.prune.js";
 import { foldSnapshots } from "./squeeze.snapshots.js";
 import { pruneToolInputs } from "./squeeze.inputs.js";
-import { measureWireBytes, estimateJsonBytes, recordMetrics } from "./squeeze.metrics.js";
+import { measureWireBytes, estimateJsonChars, recordMetrics } from "./squeeze.metrics.js";
 import { signed, visitText, cloneBody, restoreBody } from "./squeeze.text.js";
 import { buildRecallMap, collectRecallEntries, recallLabelFor, recallTokenForField, resolveRecallOptions } from "./squeeze.recall.js";
 import { resolveSlimOptions, buildHistoryLabels, slimField, isSlimEligible } from "./squeeze.slim.js";
@@ -775,7 +775,7 @@ export function onRequest(body, ctx) {
     const metricsOff = o.metrics !== true;
     const metricsWire = (b) => {
       if (metricsOff) return { bytes: 0, estimated: false };
-      if (estimateJsonBytes(b, METRICS_EXACT_MAX_BYTES) <= METRICS_EXACT_MAX_BYTES) return { bytes: measureWireBytes(b), estimated: false };
+      if (estimateJsonChars(b, METRICS_EXACT_MAX_BYTES) <= METRICS_EXACT_MAX_BYTES) return { bytes: measureWireBytes(b), estimated: false };
       return { bytes: 0, estimated: true };
     };
     const before = metricsWire(body);
@@ -814,11 +814,13 @@ export function onRequest(body, ctx) {
           imgDedupe: 0, snapshotFold: 0, structuredTrim: 0, inputPrune: 0, slim: 0, egressGate: 0 };
         const timing = { onRequestMs: r1(nowMs() - t0), preparePruneMs: r1(preparePruneMs),
           inputPruneMs: r1(inputPruneMs) };
-        recordMetrics({ protocol: proto, beforeBytes, afterBytes: beforeBytes, savedBytes: 0,
+        // Nothing was rewritten (the snapshot was restored), so the measured saving is 0 —
+        // except on an estimated body, where there is no measurement at all and savedBytes is null.
+        recordMetrics({ protocol: proto, beforeBytes, afterBytes: beforeBytes, savedBytes: bytesEstimated ? null : 0,
           estimated: bytesEstimated, rewritten: false, skipReason: reason, stages, counts, timing });
         if (o.metricsLog === true || o.debug === true) {
           console.log("squeeze: metrics " + JSON.stringify({ protocol: proto, beforeBytes,
-            afterBytes: beforeBytes, savedBytes: 0, stages, counts, timing, skipReason: reason,
+            afterBytes: beforeBytes, savedBytes: bytesEstimated ? null : 0, stages, counts, timing, skipReason: reason,
             ...(bytesEstimated ? { estimated: true } : {}) }));
         }
         if (typeof ctx.report === "function") ctx.report("skipped", 0);
@@ -870,17 +872,25 @@ export function onRequest(body, ctx) {
     let effectivePruneValue = pruneValue;
     if (pruneOn) {
       try {
-        const measured = estimateJsonBytes(body, 64 * 1024 * 1024);
-        let toolText = null;
+        // Units (see squeeze.egress.js): the gate is specified in chars throughout.
+        // estimateJsonChars counts UTF-16 length (chars); collectResults reports the
+        // tool-result text in BOTH units — totalChars for the gate's retain conversion,
+        // totalBytes for the conversion back to planPrune's byte-denominated
+        // trigger/target at the boundary. Never pass bytes where chars are expected.
+        const measured = estimateJsonChars(body, 64 * 1024 * 1024);
+        let toolTextChars = null;
+        let toolTextBytes = null;
         try {
           let spendLeft = 16 * 1024 * 1024;
           const spend = (n) => { if ((spendLeft -= n) < 0) throw new Error("egress-measure-budget"); };
-          toolText = collectResults(rows, proto, spend).totalBytes;
-        } catch { toolText = null; }
+          const toolStats = collectResults(rows, proto, spend);
+          toolTextChars = toolStats.totalChars;
+          toolTextBytes = toolStats.totalBytes;
+        } catch { toolTextChars = null; toolTextBytes = null; }
         const hostTokens = typeof ctx.lastPromptTokens === "number"
           && Number.isFinite(ctx.lastPromptTokens) && ctx.lastPromptTokens > 0 ? ctx.lastPromptTokens : null;
-        egressGate = evaluateEgressGate({ measuredChars: measured, toolTextChars: toolText,
-          lastPromptTokens: hostTokens, options: o.egressGate });
+        egressGate = evaluateEgressGate({ measuredChars: measured, toolTextChars,
+          toolTextBytes, lastPromptTokens: hostTokens, options: o.egressGate });
         if (egressGate.fired) effectivePruneValue = gatePruneValue(pruneValue, egressGate);
       } catch { egressGate = { enabled: false, fired: false }; }
     }
@@ -928,12 +938,13 @@ export function onRequest(body, ctx) {
         const after = (!bytesEstimated && imgDedupe > 0) ? metricsWire(body) : before;
         const afterBytes = after.bytes;
         const estimated = bytesEstimated || after.estimated;
-        const saved = estimated ? 0 : Math.max(0, beforeBytes - afterBytes);
+        // No measured saving on an estimated body: null, never a stage-hit count.
+        const saved = estimated ? null : Math.max(0, beforeBytes - afterBytes);
         recordMetrics({ protocol: proto, beforeBytes, afterBytes, savedBytes: saved, estimated,
           skipReason: "protected", rewritten: imgDedupe > 0, stages: { imgDedupe },
           counts, timing: { onRequestMs: nowMs() - t0, preparePruneMs, inputPruneMs: 0 } });
         if (typeof ctx.report === "function") {
-          ctx.report(imgDedupe > 0 ? "ready" : "skipped", Math.min(32768, Math.max(0, Math.round(saved))));
+          ctx.report(imgDedupe > 0 ? "ready" : "skipped", Math.min(32768, Math.max(0, Math.round(saved ?? 0))));
         }
       }
       return body;
@@ -1125,12 +1136,14 @@ export function onRequest(body, ctx) {
       const after = (!bytesEstimated && (stageHits > 0 || cacheInjected)) ? metricsWire(body) : before;
       const afterBytes = after.bytes;
       const estimated = bytesEstimated || after.estimated;
-      // Exact (bytes) only when `metrics` measured both ends below the size gate; otherwise a delta
-      // derived from what the stages reported, so `metricsLog`/`debug` stay cheap and never touch a
-      // second full body. An estimated (large) body reports 0 saved so it is never mistaken for exact.
+      // Exact (bytes) only when `metrics` measured both ends below the size gate. An estimated
+      // (large) body has no measured saving, so saved is null — never a stage-hit count: the old
+      // code wrote Math.max(0, stageHits) here, a small integer that was then aggregated and
+      // reported as bytes, which is why estimated totals were unreliable. `metricsLog`/`debug`
+      // stay cheap and never touch a second full body.
       const saved = (!metricsOff && !estimated)
         ? Math.max(0, beforeBytes - afterBytes)
-        : Math.max(0, stageHits);
+        : null;
       const written = stageHits > 0;
       const skipReason = written ? "none" : "no_savings";
       const stages = {
@@ -1160,7 +1173,9 @@ export function onRequest(body, ctx) {
           stages, counts, timing, skipReason, ...(estimated ? { estimated: true } : {}) }));
       }
       if (typeof ctx.report === "function") {
-        ctx.report(saved > 0 ? "ready" : "skipped", Math.min(32768, Math.max(0, Math.round(saved))));
+        // Status is whether the request was rewritten (same convention as the image-only
+        // path below); the byte count is the measured saving, or 0 when unmeasured.
+        ctx.report(written ? "ready" : "skipped", Math.min(32768, Math.max(0, Math.round(saved ?? 0))));
       }
     }
     return body;

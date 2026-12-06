@@ -28,10 +28,13 @@ const {
   SUMMARY_DEFAULTS,
   SUMMARY_MARKER,
   resolveSummarizeOptions,
+  measureRequest,
   evaluateGates,
   selectSpan,
   buildPromptWithLimit,
+  buildCheckpointRow,
   validateSummary,
+  applySummary,
   runSummarization,
   httpChatSummarizer,
 } = await import(pathToFileURL(SUMMARY).href);
@@ -349,6 +352,177 @@ test("tool-heavy history does not pass the prose gate: the fixture's shape stays
   const res = await runSummarization(body, ctx);
   assert.equal(res.applied, false);
   assert.equal(JSON.stringify(body), before);
+});
+
+// A chat-protocol body: optional system prompt first, then `turns` user/assistant
+// prose exchanges, then a current user question. String content throughout.
+function chatBody({ turns = 3, proseChars = 8000, userChars = 500, system = "You are a coding assistant. Follow the repo style." } = {}) {
+  const messages = [];
+  if (system !== null) messages.push({ role: "system", content: system });
+  for (let i = 0; i < turns; i++) {
+    messages.push({ role: "user", content: "user turn " + i + " " + prose(userChars, "u" + i) });
+    messages.push({ role: "assistant", content: "assistant turn " + i + " " + prose(proseChars, "a" + i) });
+  }
+  messages.push({ role: "user", content: "current question " + prose(200, "q") });
+  return { model: "test-model", messages };
+}
+
+// --- system rows are never summarized ---------------------------------------
+
+test("chat protocol: system prompt survives summarization, checkpoint follows it", async () => {
+  const body = chatBody({ turns: 3 });
+  const before = clone(body);
+  const ctx = { protocol: "chat", options: { summarize: SMALL_WINDOW }, summarize: stubFn };
+  const res = await runSummarization(body, ctx);
+  assert.equal(res.applied, true);
+  assert.equal(res.spanStart, 1, "span starts after the system prompt");
+  // The system prompt is byte-identical and still first; the checkpoint is row 1.
+  assert.deepEqual(body.messages[0], before.messages[0]);
+  assert.equal(body.messages[0].role, "system");
+  const checkpoint = body.messages[1];
+  assert.equal(checkpoint.role, "user");
+  assert.ok(typeof checkpoint.content === "string" && checkpoint.content.startsWith(SUMMARY_MARKER));
+  assert.ok(checkpoint.content.includes("rows 1.."), "header records the real span, got: "
+    + checkpoint.content.slice(0, 60));
+  // The retained tail is byte-identical to the original rows after the span.
+  assert.deepEqual(body.messages.slice(2), before.messages.slice(1 + res.spanRows));
+});
+
+test("reproduction: measureRequest -> selectSpan -> applySummary keeps the system prompt", () => {
+  // Victor's acceptance case: before the fix the roles went from
+  // [system, user, ...] to [] — messages[0] was spliced away.
+  const body = chatBody({ turns: 3 });
+  const before = clone(body);
+  const opts = resolveSummarizeOptions(SMALL_WINDOW);
+  const measure = measureRequest(body, "chat");
+  const span = selectSpan(body, "chat", opts, measure);
+  assert.ok(span && span.start === 1, "span starts after the system prompt");
+  const checkpoint = buildCheckpointRow("chat", stubSummary,
+    { spanStart: span.start, spanEnd: span.end, spanChars: span.spanChars, recallOn: true });
+  assert.equal(applySummary(body, "chat", span, checkpoint), true);
+  assert.deepEqual(body.messages.map((m) => m.role),
+    ["system", "user", "user", "assistant", "user"]);
+  assert.deepEqual(body.messages[0], before.messages[0]);
+  assert.deepEqual(body.messages.slice(2), before.messages.slice(span.end));
+});
+
+test("a system row mid-history caps the span and survives byte-identical", async () => {
+  const body = chatBody({ turns: 3 });
+  // A second system row after turn 2 (index 5): the span must stop before it.
+  const secondSystem = { role: "system", content: "Updated instructions: be concise." };
+  body.messages.splice(5, 0, secondSystem);
+  const before = clone(body);
+  const ctx = { protocol: "chat", options: { summarize: SMALL_WINDOW }, summarize: stubFn };
+  const res = await runSummarization(body, ctx);
+  assert.equal(res.applied, true);
+  assert.deepEqual(body.messages[0], before.messages[0]);
+  const kept = body.messages.find((m) => m.content === secondSystem.content);
+  assert.ok(kept, "second system row is still in the request");
+  assert.deepEqual(kept, secondSystem);
+  // Everything after the second system row is untouched.
+  const idx = body.messages.indexOf(kept);
+  assert.deepEqual(body.messages.slice(idx + 1), before.messages.slice(6));
+});
+
+test("a span of only system rows produces no summary; the original is kept", async () => {
+  // Two system rows, then a single turn: the only candidate span is the system
+  // rows themselves, so selectSpan must refuse and the body stays byte-identical.
+  const body = { model: "test-model", messages: [
+    { role: "system", content: "You are a coding assistant." },
+    { role: "system", content: "Follow the repo style." },
+    { role: "user", content: "user turn 0 " + prose(8000, "u0") },
+    { role: "assistant", content: "assistant turn 0 " + prose(8000, "a0") },
+    { role: "user", content: "current question " + prose(200, "q") },
+  ] };
+  const opts = resolveSummarizeOptions(SMALL_WINDOW);
+  assert.equal(selectSpan(body, "chat", opts), null);
+  const before = JSON.stringify(body);
+  const ctx = { protocol: "chat", options: { summarize: SMALL_WINDOW }, summarize: stubFn };
+  const res = await runSummarization(body, ctx);
+  assert.equal(res.applied, false);
+  assert.equal(res.reason, "no-span");
+  assert.equal(JSON.stringify(body), before);
+});
+
+test("applySummary refuses a span containing a system row, even hand-built", () => {
+  const body = chatBody({ turns: 1 });
+  const before = JSON.stringify(body);
+  const checkpoint = { role: "user", content: SUMMARY_MARKER + ": test" };
+  assert.equal(applySummary(body, "chat", { start: 0, end: 2 }, checkpoint), false);
+  assert.equal(JSON.stringify(body), before);
+  // A span that starts after the system row is fine.
+  assert.equal(applySummary(body, "chat", { start: 1, end: 2 }, checkpoint), true);
+  assert.equal(body.messages[0].role, "system");
+});
+
+// --- developer rows: protected exactly like system rows ------------------------
+
+test("developer rows are protected exactly like system rows (first + mid-history)", async () => {
+  // Leading developer row, then the usual system row, then a second developer row
+  // mid-history: none of them may be summarized away, and the checkpoint must land
+  // after the preserved leading rows.
+  const body = chatBody({ turns: 3 });
+  const developerFirst = { role: "developer", content: "You are a coding assistant. Be concise." };
+  body.messages.unshift(developerFirst);
+  const developerMid = { role: "developer", content: "Updated instructions: be concise." };
+  body.messages.splice(6, 0, developerMid);
+  const before = clone(body);
+  const ctx = { protocol: "chat", options: { summarize: SMALL_WINDOW }, summarize: stubFn };
+  const res = await runSummarization(body, ctx);
+  assert.equal(res.applied, true);
+  assert.equal(res.spanStart, 2, "span starts after the leading developer + system rows");
+  assert.deepEqual(body.messages[0], before.messages[0], "leading developer row survives");
+  assert.deepEqual(body.messages[1], before.messages[1], "system row survives");
+  assert.ok(body.messages[2].content.startsWith(SUMMARY_MARKER), "checkpoint lands after the preserved rows");
+  const kept = body.messages.find((m) => m.content === developerMid.content);
+  assert.ok(kept, "mid-history developer row is still in the request");
+  assert.deepEqual(kept, developerMid);
+  assert.deepEqual(body.messages.slice(4), before.messages.slice(7), "tail after the mid developer row is untouched");
+});
+
+test("a span of only developer rows produces no summary; the original is kept", async () => {
+  // Two long developer rows, then a single turn: the only candidate span is the
+  // developer rows themselves, so selectSpan must refuse and the body stays byte-identical.
+  // (The rows are long on purpose: short ones would fail the min-span gate instead, and
+  // the test would pass for the wrong reason.)
+  const body = { model: "test-model", messages: [
+    { role: "developer", content: "You are a coding assistant. " + prose(8000, "d0") },
+    { role: "developer", content: "Follow the repo style. " + prose(8000, "d1") },
+    { role: "user", content: "user turn 0 " + prose(8000, "u0") },
+    { role: "assistant", content: "assistant turn 0 " + prose(8000, "a0") },
+    { role: "user", content: "current question " + prose(200, "q") },
+  ] };
+  const opts = resolveSummarizeOptions(SMALL_WINDOW);
+  assert.equal(selectSpan(body, "chat", opts), null);
+  const before = JSON.stringify(body);
+  const ctx = { protocol: "chat", options: { summarize: SMALL_WINDOW }, summarize: stubFn };
+  const res = await runSummarization(body, ctx);
+  assert.equal(res.applied, false);
+  assert.equal(res.reason, "no-span");
+  assert.equal(JSON.stringify(body), before);
+});
+
+test("applySummary refuses a span containing a developer row, even hand-built", () => {
+  const body = chatBody({ turns: 1, system: null });
+  body.messages.unshift({ role: "developer", content: "Be concise." });
+  const before = JSON.stringify(body);
+  const checkpoint = { role: "user", content: SUMMARY_MARKER + ": test" };
+  assert.equal(applySummary(body, "chat", { start: 0, end: 2 }, checkpoint), false);
+  assert.equal(JSON.stringify(body), before);
+  // A span that starts after the developer row is fine.
+  assert.equal(applySummary(body, "chat", { start: 1, end: 2 }, checkpoint), true);
+  assert.equal(body.messages[0].role, "developer");
+});
+
+test("applySummary refuses a span containing a developer row on responses too", () => {
+  const body = { input: [
+    { type: "message", role: "developer", content: [{ type: "input_text", text: "Be concise." }] },
+    { type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] },
+  ] };
+  const checkpoint = { type: "message", role: "user",
+    content: [{ type: "input_text", text: SUMMARY_MARKER + ": test" }] };
+  assert.equal(applySummary(body, "responses", { start: 0, end: 1 }, checkpoint), false);
+  assert.equal(body.input.length, 2);
 });
 
 // --- validation units -----------------------------------------------------------

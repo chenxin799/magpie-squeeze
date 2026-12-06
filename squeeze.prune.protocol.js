@@ -79,16 +79,21 @@ function textVerdict(text, spend, level) {
 // Count arbitrary textual leaves in a structured Gemini *payload*, including a structured error.
 // Identity/status metadata is excluded. Unknown payload fields can contribute bytes but are never
 // writable. Arrays/objects from the incoming JSON have already passed the shared depth/node gate.
+// Returns both units: UTF-8 bytes (what planPrune's trigger/target count) and UTF-16 chars
+// (what the char-denominated stages — the egress gate — count). The two must never be
+// confused: for non-ASCII text they differ by up to 3x.
 function payloadBytes(value, spend) {
   spend(1);
-  if (typeof value === "string") return bytes(value, spend);
-  if (!value || typeof value !== "object") return 0;
-  let n = 0;
+  if (typeof value === "string") return { bytes: bytes(value, spend), chars: value.length };
+  if (!value || typeof value !== "object") return { bytes: 0, chars: 0 };
+  let n = 0, c = 0;
   for (const key in value) {
     spend(1 + key.length);
-    n += payloadBytes(value[key], spend);
+    const sub = payloadBytes(value[key], spend);
+    n += sub.bytes;
+    c += sub.chars;
   }
-  return n;
+  return { bytes: n, chars: c };
 }
 
 function flagsSafe(wrapper, keys, spend) {
@@ -123,7 +128,7 @@ const geminiPartKeys = ["functionCall", "function_call", "functionResponse", "fu
 export function collectResults(rows, proto, spend) {
   const groups = [];
   const calls = new Map(), outputs = new Map();
-  let group = null, lastModel = -1, lastResponseCall = -2, totalBytes = 0, row;
+  let group = null, lastModel = -1, lastResponseCall = -2, totalBytes = 0, totalChars = 0, row;
 
   function startModel(i, responseCall = false) {
     lastModel = i;
@@ -194,6 +199,7 @@ export function collectResults(rows, proto, spend) {
     if (typeof obj[key] !== "string") unsupported();
     const n = bytes(obj[key], spend);
     totalBytes += n;
+    totalChars += obj[key].length; // same fields, UTF-16 chars — see totalBytes above
     r.fields.push({ obj, key, bytes: n });
   }
   function content(r, obj, key) {
@@ -298,7 +304,11 @@ export function collectResults(rows, proto, spend) {
             for (const key in fr.response) {
               spend(1 + key.length);
               if (payloadKeys.has(key) && typeof fr.response[key] === "string") field(r, fr.response, key);
-              else if (key === "error" || (!statusKeys.has(key) && key !== "tool")) totalBytes += payloadBytes(fr.response[key], spend);
+              else if (key === "error" || (!statusKeys.has(key) && key !== "tool")) {
+                const pb = payloadBytes(fr.response[key], spend);
+                totalBytes += pb.bytes;
+                totalChars += pb.chars;
+              }
             }
           } else unsupported();
         } else if (typeof p.text !== "string" && !p.inlineData && !p.inline_data && !p.fileData && !p.file_data) unsupported();
@@ -336,5 +346,5 @@ export function collectResults(rows, proto, spend) {
       }
     }
   }
-  return { totalBytes, candidates };
+  return { totalBytes, totalChars, candidates };
 }

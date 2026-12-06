@@ -57,13 +57,18 @@ export function measureWireBytes(body) {
   return utf8Length(json);
 }
 
-// Cheap wire-size estimate used only as a gate, so `metrics` never runs a full stringify + UTF-8 pass
-// over a large body. It is a single O(nodes) structural walk that reads each string's `.length` but
-// never scans a code unit, escapes or re-serializes it. Numbers/booleans are approximated; strings are
-// counted at their UTF-16 length (exact for ASCII such as base64, a lower bound otherwise). It never
-// throws and holds no body text. A body this walk rates above the caller's threshold is measured as 0.
+// Cheap wire-size estimate in CHARS (UTF-16 code units), used only as a gate, so `metrics`
+// never runs a full stringify + UTF-8 pass over a large body. It is a single O(nodes)
+// structural walk that reads each string's `.length` but never scans a code unit, escapes
+// or re-serializes it. Numbers/booleans are approximated; strings are counted at their
+// UTF-16 length (exact for ASCII such as base64, a lower bound for the true UTF-8 wire
+// bytes otherwise — on CJK-heavy requests the estimate is low, so a gate using it may fire
+// late; it never fires early). It never throws and holds no body text. A body this walk
+// rates above the caller's threshold is measured as 0. The name used to be
+// `estimateJsonBytes`; it was renamed because the value is chars, not bytes, and the
+// egress gate was silently comparing it against byte-denominated values.
 const EST_MAX_NODES = 1 << 20;
-export function estimateJsonBytes(body, limit) {
+export function estimateJsonChars(body, limit) {
   const cap = typeof limit === "number" && limit >= 0 ? limit : Infinity;
   let nodes = EST_MAX_NODES;
   let total = 0;
@@ -146,11 +151,13 @@ function sanitizeTiming(raw) {
 }
 
 // 把一条原始 entry 收窄为紧凑、无 PII 的摘要。白名单之外的一切字段都丢弃。
+// savedBytes 为 null 表示“没有实测的节省”（估算的 body，或根本没有测量）：它保持 null，
+// 绝不被当作字节求和或折算成百分比；数字 0 是真实测到的零，仍保留为 0。
 function compactSummary(entry) {
   const e = entry && typeof entry === "object" ? entry : {};
   const beforeBytes = nonNegInt(e.beforeBytes);
   const afterBytes = nonNegInt(e.afterBytes);
-  const savedBytes = nonNegInt(e.savedBytes);
+  const savedBytes = e.savedBytes === null || e.savedBytes === undefined ? null : nonNegInt(e.savedBytes);
   const skipReason = SKIP_REASONS.includes(e.skipReason) ? e.skipReason : "none";
   const protocol = enumString(e.protocol, "");
   const stages = sanitizeStages(e.stages);
@@ -159,7 +166,8 @@ function compactSummary(entry) {
     beforeBytes,
     afterBytes,
     savedBytes,
-    savingsPct: beforeBytes > 0 ? Math.round((savedBytes / beforeBytes) * 10000) / 100 : 0,
+    savingsPct: savedBytes === null ? null
+      : beforeBytes > 0 ? Math.round((savedBytes / beforeBytes) * 10000) / 100 : 0,
     skipReason,
     rewritten: e.rewritten === true,
     stages,
@@ -199,7 +207,9 @@ export function createMetricsCollector() {
     if (summary.skipReason === "error") state.errors += 1;
     state.totalBeforeBytes += summary.beforeBytes;
     state.totalAfterBytes += summary.afterBytes;
-    state.totalSavedBytes += summary.savedBytes;
+    // Null savings are skipped, never summed: an estimated row contributes nothing to the
+    // totals, so it can neither inflate nor deflate them.
+    if (summary.savedBytes !== null) state.totalSavedBytes += summary.savedBytes;
     for (const stage of STAGES) if (summary.stages[stage]) state.byStage[stage] += summary.stages[stage];
     state.recent.push(summary);
     if (state.recent.length > RING_MAX) state.recent.splice(0, state.recent.length - RING_MAX);

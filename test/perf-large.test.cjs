@@ -150,6 +150,9 @@ test("a large body with metrics on is marked estimated (0 bytes), not exactly me
   assert.equal(entry.estimated, true, "large body is flagged estimated");
   assert.equal(entry.beforeBytes, 0, "no exact before measurement on a large body");
   assert.equal(entry.afterBytes, 0, "no exact after measurement on a large body");
+  assert.equal(entry.savedBytes, null, "estimated saving is null, never a stage-hit count");
+  assert.equal(entry.savingsPct, null, "no percentage without a measured saving");
+  assert.equal(snap.totalSavedBytes, 0, "null is skipped, never summed");
   const line = logs.find((l) => l.startsWith("squeeze: metrics "));
   assert.ok(line, "a metrics line is emitted");
   assert.equal(JSON.parse(line.slice("squeeze: metrics ".length)).estimated, true, "log carries estimated");

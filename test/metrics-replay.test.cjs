@@ -64,7 +64,7 @@ test("measureWireBytes matches Buffer.byteLength(JSON.stringify) and never throw
   assert.equal(M.measureWireBytes(cyc), 0);
 });
 
-test("estimateJsonBytes supports early exit at limit without reading later nodes", () => {
+test("estimateJsonChars supports early exit at limit without reading later nodes", () => {
   let visitedTail = false;
   const obj = {
     head: "x".repeat(200),
@@ -73,9 +73,9 @@ test("estimateJsonBytes supports early exit at limit without reading later nodes
       return "y".repeat(200);
     },
   };
-  assert.ok(M.estimateJsonBytes(obj, 100) > 100, "stops once limit is exceeded");
+  assert.ok(M.estimateJsonChars(obj, 100) > 100, "stops once limit is exceeded");
   assert.equal(visitedTail, false, "later properties are not walked once cap is crossed");
-  assert.ok(M.estimateJsonBytes(obj) > 400, "without limit walks full object");
+  assert.ok(M.estimateJsonChars(obj) > 400, "without limit walks full object");
   assert.equal(visitedTail, true);
 });
 
@@ -107,6 +107,38 @@ test("recordMetrics accumulates counters and getMetricsSnapshot/resetMetrics wor
   assert.equal(snap.calls, 0);
   assert.equal(snap.totalSavedBytes, 0);
   assert.equal(snap.recent.length, 0);
+});
+
+test("estimated rows report savedBytes/savingsPct null and never move totals", () => {
+  // Regression: estimated savedBytes used to be written as a stage-hit count (a small
+  // integer), which was then summed and reported as bytes. An estimated row must
+  // contribute nothing to any total.
+  M.resetMetrics();
+  M.recordMetrics({ protocol: "anthropic", beforeBytes: 1000, afterBytes: 400, savedBytes: 600,
+    rewritten: true, skipReason: "none", stages: { toolDedupe: 2 } });
+  M.recordMetrics({ protocol: "anthropic", beforeBytes: 0, afterBytes: 0, savedBytes: null,
+    estimated: true, rewritten: true, skipReason: "none", stages: { historyTrim: 1 } });
+  const snap = M.getMetricsSnapshot();
+  assert.equal(snap.calls, 2, "both rows are counted as calls");
+  assert.equal(snap.totalSavedBytes, 600, "estimated row must not move the total");
+  assert.equal(snap.totalBeforeBytes, 1000);
+  assert.equal(snap.totalAfterBytes, 400);
+  const est = snap.recent[1];
+  assert.equal(est.savedBytes, null, "estimated saving is unknown, never a count");
+  assert.equal(est.savingsPct, null, "no percentage without a measured saving");
+  assert.equal(est.estimated, true);
+  const exact = snap.recent[0];
+  assert.equal(exact.savedBytes, 600, "exact rows still report real bytes");
+  assert.equal(exact.savingsPct, 60);
+});
+
+test("a record with no saving measurement reports savedBytes/savingsPct null", () => {
+  M.resetMetrics();
+  M.recordMetrics({ protocol: "chat", skipReason: "not_writable" });
+  const entry = M.getMetricsSnapshot().recent[0];
+  assert.equal(entry.savedBytes, null);
+  assert.equal(entry.savingsPct, null);
+  assert.equal(M.getMetricsSnapshot().totalSavedBytes, 0, "null never enters the total");
 });
 
 test("the recent ring buffer is bounded to 64 entries (oldest evicted)", () => {
@@ -212,6 +244,32 @@ test("o.metrics === true populates the snapshot accurately", () => {
   assert.equal(snap.totalSavedBytes, before - after);
   assert.equal(snap.bySkipReason.none, 1);
   assert.ok(snap.byStage.toolDedupe >= 1, "toolDedupe stage recorded");
+});
+
+test("estimated onRequest rows: savedBytes/savingsPct null in snapshot and log line", () => {
+  // A body above the 256 KiB exact-measurement gate: the middleware must not write a
+  // stage-hit count into savedBytes, and the totals must stay at 0, not NaN or a count.
+  M.resetMetrics();
+  const big = "x".repeat(300000);
+  const body = anth(big, big);
+  const logs = [];
+  const real = console.log;
+  console.log = (msg) => logs.push(String(msg));
+  try {
+    onRequest(body, { protocol: "anthropic", options: { metrics: true, metricsLog: true, historyPrune: false } });
+  } finally { console.log = real; }
+  const snap = M.getMetricsSnapshot();
+  assert.equal(snap.calls, 1);
+  const entry = snap.recent[0];
+  assert.equal(entry.estimated, true);
+  assert.equal(entry.savedBytes, null, "estimated saving is unknown, never a stage-hit count");
+  assert.equal(entry.savingsPct, null);
+  assert.equal(snap.totalSavedBytes, 0, "null is skipped, never summed");
+  const line = logs.find((l) => l.startsWith("squeeze: metrics "));
+  assert.ok(line, "a metrics line is emitted");
+  const payload = JSON.parse(line.slice("squeeze: metrics ".length));
+  assert.equal(payload.savedBytes, null);
+  assert.equal(payload.estimated, true, "the log line flags the estimate explicitly");
 });
 
 test("without o.metrics a rewrite records nothing into the shared snapshot", () => {
