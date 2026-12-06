@@ -481,9 +481,12 @@ test("chunks: 3-line probe finds the same-entity source when no 6-line probe mat
 
 const S = Buffer.byteLength(bigText("file-a"), "utf8");
 assert.ok(S > 40000, `fixture field size ${S}`);
-// Batch = one field's worth of savings: a batch takes exactly one candidate,
-// so which candidate is first decides what is pruned.
-const PRUNE_OPTS_A = { triggerBytes: 4 * S - 1000, targetBytes: 3 * S + 1000 };
+// Staleness ordering drives the LEGACY greedy pass (cacheAlign:false), which re-cuts the whole
+// prefix on every call. The cache-aligned batch path deliberately commits in row (age) order so a
+// settled marker is never withdrawn (see README, "Cache-aligned batch pruning"); its own stickiness
+// guarantees are covered by test/history-prune.test.cjs. A greedy pass with `targetBytes` set so
+// only one field's saving reaches it makes the ORDER decide what is pruned in a single call.
+const PRUNE_OPTS_A = { triggerBytes: 4 * S - 1000, targetBytes: 3 * S + 1000, cacheAlign: false };
 const readEx = (file, tag) => ({ name: "Read", input: { file_path: file }, text: bigText(tag) });
 
 test("prune: superseded result is pruned before a still-current one of the same size", () => {
@@ -516,7 +519,8 @@ test("prune: without supersession the oldest goes first (control)", () => {
 test("prune: sticky still-current result is kept while a non-sticky one is pruned", () => {
   const ranged = bigText("file-y", 50);
   const R = Buffer.byteLength(ranged, "utf8");
-  const opts = { triggerBytes: 2 * S + R + 1000, targetBytes: S + R + 3000 };
+  // Greedy with target 2S+3000: one field's saving clears it, so only the FIRST candidate goes.
+  const opts = { triggerBytes: 2 * S + R + 1000, targetBytes: 2 * S + 3000, cacheAlign: false };
   const body = anthEx([
     readEx("/tmp/y.js", "file-y"), // row 2, full-file Y: sticky (re-read this turn)
     readEx("/tmp/x.js", "file-x"), // row 4, X: not sticky
