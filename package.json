@@ -24,6 +24,7 @@
     "squeeze.images.js",
     "squeeze.history.js",
     "squeeze.snapshots.js",
+    "squeeze.slim.js",
     "squeeze.prune.js",
     "squeeze.prune.protocol.js",
     "squeeze.inputs.js",
