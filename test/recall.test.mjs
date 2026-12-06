@@ -442,6 +442,84 @@ test("hook: an unwritable log reports the dangling tokens instead of hiding them
   for (const label of labels) assert.equal(readRecord(dir, label), null, "the token has no record behind it");
 });
 
+// The duplicate side of the same warning, and the reason the check reads the log by hash rather
+// than counting appendEntries' return value. A record is keyed by the text's hash, so two
+// originals with the same text are one record (README, "Labels") whatever their facet: the
+// second is a `skipped`, not a loss. Counting `fresh.length - appended` reported it as one, on
+// every request that repeats content — a false alarm on the ordinary path.
+test("hook: identical originals in one request share a record without an incomplete warning", async (t) => {
+  const dir = tmpStore(t);
+  withHome(t, dir);
+  const text = "one body, read twice\n" + BIG("d", 500);
+  // Two results with the same text from different paths: different facets (document:same.js vs
+  // document:other.js), so two distinct labels — and one record, because the hash is of the text
+  // alone. Both labels resolve through that one record (readRecord compares meta.hash, not the
+  // facet). snapshotFold leaves them alone: a different target is a different entity.
+  const body = twoTurnBody("separator " + BIG("s", 40), { file_path: "/tmp/same.js" });
+  body.messages.splice(3, 0,
+    { role: "assistant", content: [{ type: "tool_use", id: "a2", name: "Read", input: { file_path: "/tmp/other.js" } }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "a2", is_error: false, content: text }] });
+  body.messages[2].content[0].content = text;
+  // The shape the warning used to fire on: two candidates sharing one hash.
+  const entries = collectRecallEntries(clone(body), "anthropic", { recall: true });
+  assert.equal(entries.length, 2, "the request enumerates two candidates");
+  assert.equal(new Set(entries.map((e) => labelHash(e.label))).size, 1, "but they share one content hash");
+  assert.equal(new Set(entries.map((e) => e.label)).size, 2, "and two labels, one per facet");
+  const errors = [];
+  const realError = console.error;
+  console.error = (...args) => { errors.push(args.join(" ")); };
+  try { await hookOnRequest(clone(body), { protocol: "anthropic", options: { recall: true } }); }
+  finally { console.error = realError; }
+  assert.deepEqual(errors, [], "an identical original is a skip, not a missing record");
+  assert.equal(storeStats(dir).records, 1, "the two candidates are one record");
+  // Both stubs carry a token naming their own facet, and both resolve to the shared original.
+  const live = clone(body);
+  middlewareOnRequest(live, { protocol: "anthropic",
+    options: { historyPrune: { triggerBytes: 1024, targetBytes: 0, minFieldBytes: 256 }, historyTrim: false, toolDedupe: false } });
+  const labels = tokenLabelsIn(live);
+  assert.equal(labels.length, 2, "both results were stubbed");
+  for (const label of labels) assert.equal(readRecord(dir, label).text, text, "each token resolves to the original");
+});
+
+// The true positive, with an append that fails without throwing: a write error is swallowed into
+// appendEntries' counters, so only the log itself can tell the hook whether a label is there.
+// A leftover .txt *directory* at the record's name makes the tmp-file rename fail (ENOTEMPTY)
+// while the meta is still absent, which is exactly the store's non-throwing failure shape.
+test("hook: a real per-entry write failure is reported with the right count", async (t) => {
+  const dir = tmpStore(t);
+  withHome(t, dir);
+  const failing = "never stored\n" + BIG("m", 500);
+  const fine = "stored fine\n" + BIG("n", 500);
+  const failingLabel = labelFor({ text: failing, tool: "Read", path: "/tmp/fail.js" });
+  const failingHash = labelHash(failingLabel);
+  fs.mkdirSync(path.join(dir, failingHash + ".txt"), { recursive: true });
+  fs.writeFileSync(path.join(dir, failingHash + ".txt", "blocker"), "x");
+  assert.equal(readRecord(dir, failingLabel), null, "precondition: the failing label is not readable");
+  const body = { model: "m", messages: [
+    { role: "user", content: "go" },
+    { role: "assistant", content: null,
+      tool_calls: [{ id: "a", function: { name: "Read", arguments: "{\"file_path\":\"/tmp/fail.js\"}" } }] },
+    { role: "tool", tool_call_id: "a", content: failing },
+    { role: "assistant", content: null,
+      tool_calls: [{ id: "b", function: { name: "Read", arguments: "{\"file_path\":\"/tmp/fine.js\"}" } }] },
+    { role: "tool", tool_call_id: "b", content: fine },
+    { role: "user", content: "now" },
+  ] };
+  const errors = [];
+  const realError = console.error;
+  console.error = (...args) => { errors.push(args.join(" ")); };
+  try { await hookOnRequest(clone(body), { protocol: "chat", options: { recall: true } }); }
+  finally { console.error = realError; }
+  assert.equal(errors.length, 1, "exactly one warning: " + JSON.stringify(errors));
+  assert.match(errors[0],
+    /^squeeze\(hooks\): recall log incomplete — 1 of 2 originals were not stored; stubs will carry tokens that cannot be resolved$/);
+  // One of the two really is on disk (so the count is not the entry count), and the warning
+  // names the one that is not: the label the middleware will stamp is the unresolvable one.
+  assert.equal(readRecord(dir, failingLabel), null, "the failed label stays unreadable");
+  assert.ok(readRecord(dir, labelFor({ text: fine, tool: "Read", path: "/tmp/fine.js" })),
+    "the other original was stored");
+});
+
 test("e2e: historyPrune marker carries a recall token that recovers the original", async (t) => {
   const original = "file content\n" + BIG("f", 5000);
   const body = twoTurnBody(original, { file_path: "/src/app.js" }, "Read");

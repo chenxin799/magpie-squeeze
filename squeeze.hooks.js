@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { planImages } from "./squeeze.images.js";
 import { cloneBody, restoreBody } from "./squeeze.text.js";
-import { collectRecallEntries, resolveRecallOptions } from "./squeeze.recall.js";
+import { collectRecallEntries, recallHashOf, resolveRecallOptions } from "./squeeze.recall.js";
 import { appendEntries, listRecords, storeRoot } from "./squeeze.recall.store.js";
 import { runSummarization } from "./squeeze.summary.js";
 import { applyPreset } from "./squeeze.presets.js";
@@ -76,19 +76,40 @@ function logRecallCandidates(body, ctx, o, start) {
   // the model or the operator will not be able to resolve, and the stub around it still claims
   // the original was kept. That state cannot be prevented from this side of the process
   // boundary (see README, "Known limit: the log can be unavailable"), so it is reported.
-  let result;
   try {
-    result = appendEntries(root, fresh, opts, session);
+    appendEntries(root, fresh, opts, session);
   } catch (e) {
     const why = e && e.message ? e.message : String(e);
     console.error("squeeze(hooks): recall log unavailable — stubs will carry tokens that cannot be resolved: " + why);
     return;
   }
   // appendEntries swallows per-entry write failures into its counters, so a partial append is
-  // the same user-visible loss as a throw and is reported the same way.
-  const missing = fresh.length - (result && Number.isSafeInteger(result.appended) ? result.appended : 0);
+  // the same user-visible loss as a throw and is reported the same way. Its counters are not the
+  // check, though: `skipped` also counts an original that was already on disk, and identical
+  // originals share one record (README, "Labels") — a duplicate result is a skip with nothing
+  // missing. What matters is whether the label a token will name can be read back, so each
+  // distinct label this request enumerated is resolved the way `readRecord` resolves it: through
+  // its hash, against the record metas the store now holds. Comparing labels would be wrong,
+  // because two facets over the same text are two labels but one hash and one record, and both
+  // labels do resolve. One listing of the metas (which the filter above already pays for) is the
+  // whole cost; no record text is read.
+  let storedHashes;
+  try {
+    storedHashes = new Set(listRecords(root, { limit: Number.MAX_SAFE_INTEGER }).map((m) => m.hash));
+  } catch (e) {
+    const why = e && e.message ? e.message : String(e);
+    console.error("squeeze(hooks): recall log unavailable — stubs will carry tokens that cannot be resolved: " + why);
+    return;
+  }
+  const wanted = new Map(); // label -> hash, one entry per distinct label the tokens will name
+  for (const e of fresh) {
+    const hash = recallHashOf(e.label);
+    if (hash) wanted.set(e.label, hash);
+  }
+  let missing = 0;
+  for (const hash of wanted.values()) if (!storedHashes.has(hash)) missing++;
   if (missing > 0) {
-    console.error("squeeze(hooks): recall log incomplete — " + missing + " of " + fresh.length
+    console.error("squeeze(hooks): recall log incomplete — " + missing + " of " + wanted.size
       + " originals were not stored; stubs will carry tokens that cannot be resolved");
   }
   if (o.debug) console.log(`squeeze(hooks): recall logged ${fresh.length} candidates`);
