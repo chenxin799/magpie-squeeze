@@ -221,6 +221,12 @@ export function pairToolCalls(rows, proto) {
         put(b.id, { name: b.name, args: b.input });
       }
     } else if (proto === "chat") {
+      if (row.role === "function" && !isChatResultRow(row)) {
+        // Legacy `role:"function"` also spells a CALL on some hosts (name + arguments, no content).
+        // That is a call row, and pairing it here keeps the positional fallback honest.
+        put(undefined, { name: row.name, args: row.arguments });
+        continue;
+      }
       if (row.role !== "assistant") continue;
       if (Array.isArray(row.tool_calls)) {
         for (const c of row.tool_calls) {
@@ -255,8 +261,11 @@ export function pairToolCalls(rows, proto) {
       if (row.role !== "user" || !Array.isArray(row.content)) continue;
       for (const b of row.content) if (b && b.type === "tool_result") ids.push(b.tool_use_id);
     } else if (proto === "chat") {
-      if (row.role !== "tool") continue;
+      // Both spellings of a chat result row pair the same way: `role:"tool"` names its call in
+      // tool_call_id, the legacy `role:"function"` result in name (see isChatResultRow).
+      if (!isChatResultRow(row)) continue;
       if (typeof row.tool_call_id === "string") ids.push(row.tool_call_id);
+      else if (typeof row.name === "string") ids.push(row.name);
     } else if (proto === "responses") {
       if (row.type !== "function_call_output" && row.type !== "custom_tool_call_output") continue;
       if (typeof row.call_id === "string") ids.push(row.call_id);
@@ -439,8 +448,11 @@ export function spanRecallCoverage(body, proto, options, span) {
   return { ok: true, row: null };
 }
 
-// Whether a row must be treated as tool text the log has to hold, by the shape rules visitText
-// enumerates with. Only such a row can be "text the log must hold"; everything else is prose.
+// Whether a row must be treated as tool text the log has to hold. For a well-formed result row this
+// is the shape visitText enumerates. The legacy `role:"function"` is ambiguous — the host uses it
+// for a result on some clients and for a call (name + arguments) on others, and a shape this code
+// does not recognise could be either — so EVERY `role:"function"` row counts: unrecognised means
+// protect, never delete. The conservative direction costs a missed summary of one row, never text.
 function rowCarriesToolText(row, proto) {
   if (proto === "gemini") {
     if (!Array.isArray(row.parts)) return false;
@@ -454,7 +466,7 @@ function rowCarriesToolText(row, proto) {
   if (proto === "responses") {
     return row.type === "function_call_output" || row.type === "custom_tool_call_output";
   }
-  if (proto === "chat") return isChatResultRow(row);
+  if (proto === "chat") return isChatResultRow(row) || row.role === "function";
   return false;
 }
 

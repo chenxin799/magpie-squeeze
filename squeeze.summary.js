@@ -233,7 +233,7 @@ function rowHasErrorResult(row, proto) {
     }
     return false;
   }
-  if (proto === "chat") return row.role === "tool" && isErrorFlag(row.is_error);
+  if (proto === "chat") return isChatResultRow(row) && isErrorFlag(row.is_error);
   if (proto === "responses") {
     if (row.type !== "function_call_output" && row.type !== "custom_tool_call_output") return false;
     return isErrorFlag(row.is_error) || (row.status !== undefined && row.status !== "completed");

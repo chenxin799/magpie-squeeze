@@ -1014,6 +1014,38 @@ test("gemini: the recall enumerator walks contents and the hook stores the origi
   assert.ok(entries.every((e) => typeof e.row === "number"), "each entry names its row");
 });
 
+// chat role:"function" (legacy): its result text is tool text, and an error flag stops the span.
+test("role:function is a tool result for the enumerator and for the span", () => {
+  const opts = resolveSummarizeOptions(TINY_WINDOW);
+  const body = functionRowBody(1);
+  const entries = collectRecallEntries(body, "chat", { recall: true });
+  assert.ok(entries.some((e) => e.row === 3), "the function row's text is enumerated");
+  const span = selectSpan(body, "chat", opts, measureRequest(body, "chat"));
+  assert.ok(span && span.end <= 3, "an is_error function row stops the span, got " + JSON.stringify(span));
+});
+
+// The fail-closed side: an ambiguous function row is protected even when it is not enumerable.
+test("role:function with an unrecognised shape is never covered by a span", () => {
+  const opts = resolveSummarizeOptions(TINY_WINDOW);
+  for (const odd of [
+    { role: "function", name: "Bash", arguments: "{}" },
+    { role: "function", name: "Bash" },
+    { role: "function", name: "Bash", content: [{ type: "text", text: "x".repeat(300) }] },
+  ]) {
+    const body = { model: "m", messages: [
+      { role: "user", content: "u0 " + "u".repeat(400) },
+      { role: "assistant", content: "a0 " + "a".repeat(400) },
+      odd,
+      { role: "assistant", content: "a1 " + "a".repeat(400) },
+      { role: "user", content: "u1 " + "u".repeat(400) },
+      { role: "assistant", content: "a2 " + "a".repeat(400) },
+      { role: "user", content: "current" },
+    ] };
+    const span = selectSpan(body, "chat", opts, measureRequest(body, "chat"));
+    assert.ok(!span || span.end <= 2, "ambiguous function row protected: " + JSON.stringify(odd));
+  }
+});
+
 test("gemini: a non-success envelope stops the span (payload.error / ok:false / status)", () => {
   const opts = resolveSummarizeOptions(TINY_WINDOW);
   for (const resp of [

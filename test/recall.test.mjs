@@ -792,3 +792,34 @@ test("hook: a gemini request stores its originals, so a fold marker resolves", a
     assert.ok(readRecord(dir, label), "every gemini token resolves: " + label);
   }
 });
+
+// Legacy chat: a role:"function" result row carries its text in `content`, like role:"tool".
+test("enumerator: chat role:function result text is enumerated and paired", () => {
+  const text = "fn " + BIG("f", 500);
+  const body = { messages: [
+    { role: "user", content: "go" },
+    { role: "assistant", content: null, function_call: { name: "Read", arguments: "{\"file_path\":\"/a.js\"}" } },
+    { role: "function", name: "Read", content: text },
+    { role: "assistant", content: "done" },
+    { role: "user", content: "current" },
+  ] };
+  const entries = collectRecallEntries(body, "chat", { recall: true });
+  const e = entries.find((x) => x.text === text);
+  assert.ok(e, "role:function result text is enumerated");
+  assert.equal(e.row, 2);
+});
+
+test("hook: a role:function result is stored and its stub token resolves", async (t) => {
+  const dir = tmpStore(t);
+  withHome(t, dir);
+  const text = "fn " + BIG("f", 500);
+  const make = () => ({ messages: [
+    { role: "user", content: "go" },
+    { role: "assistant", content: null, function_call: { name: "Read", arguments: "{\"file_path\":\"/a.js\"}" } },
+    { role: "function", name: "Read", content: text },
+    { role: "assistant", content: "done" },
+    { role: "user", content: "current" },
+  ] });
+  await hookOnRequest(make(), { protocol: "chat", options: { recall: true } });
+  assert.ok(storeStats(dir).records >= 1, "the function row's text was stored");
+});

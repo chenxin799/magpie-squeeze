@@ -143,7 +143,7 @@ export function visitText(item, proto, steps, emit) {
   // 工具输出条目含 function_call_output 与 custom_tool_call_output 两种；文本都在 output 字段。
   const output = proto === "responses" && isToolOutputItem(item, proto);
   if (proto === "responses" && !output && item.type && item.type !== "message") return;
-  const tool = output || (proto === "chat" && item.role === "tool");
+  const tool = output || (proto === "chat" && isChatResultRow(item));
   const key = output ? "output" : "content";
   const content = item[key];
   if (typeof content === "string") { emit(item, key, tool); return; }
