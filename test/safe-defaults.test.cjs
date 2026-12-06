@@ -119,7 +119,7 @@ test("manifest declares the 0.4.0 default-on truthfully and keeps real risks off
 });
 
 test("manifest declares the 0.5.0 version and the preset default truthfully", () => {
-  assert.equal(pkg.version, "0.5.0", "package version is 0.5.0 (code was 0.5.0 content since the audit)");
+  assert.equal(pkg.version, "0.5.1", "package version is 0.5.1 (0.5.0 content plus the README/doc patch)");
   assert.equal(manifest.preset, "default", "preset defaults to the tuned configuration");
   assert.equal(manifest.historyTrim, true, "tuned default keeps historyTrim on (safe preset turns it off)");
 });
