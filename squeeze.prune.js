@@ -446,18 +446,18 @@ export function planPruneStrict(rows, proto, guard) {
   // returns earlier; this keeps pruneHistory and any direct caller fail-closed too).
   if (guard.protected) return [];
   const { candidates: rawCandidates, totalBytes } = collectResults(rows, proto, guard.spend);
-  // Entity-label staleness ordering (squeeze.stale.js): superseded results are
-  // pruned before merely old or large ones, and a still-current (sticky) large
-  // result is pruned last — kept longer, not kept forever. Best-effort: any
-  // failure in scoring returns the candidates in their existing row order, so
-  // scoring can never abort a prune or change what the batch loop does. The
-  // order is computed from the pristine inbound body (supersession is
-  // monotonic — a newer same-entity result stays in the request), so the
-  // cache-aligned batches keep the same leading candidates across turns; see
-  // squeeze.stale.js for the one bounded exception (sticky flip on a ranged
-  // re-read). The batch and legacy loops below both iterate `candidates`.
-  let candidates = rawCandidates;
-  try { candidates = orderPruneCandidates(rawCandidates, rows, proto); } catch { candidates = rawCandidates; }
+  // Candidate order. The cache-aligned batch path (guard.batchBytes > 0) commits one fixed-size
+  // watermark batch at a time and promises the settled pruned prefix stays byte-identical while
+  // turns are appended (README, "Cache-aligned batch pruning"). That promise needs an ordering
+  // that only ever appends, and none of the staleness score's inputs is monotone: a later, larger
+  // result raises the size term, a newer same-entity result turns supersession on (+100), and the
+  // focal turn moves forward so sticky flips (−50) — each can lift a candidate that already went
+  // out with a marker ahead of one still waiting, reorder a batch, and withdraw that marker while
+  // re-sending its original text. The batch path therefore keeps `collectResults`' row order (age
+  // order), which never moves a settled row: a candidate that has already been marked stays in the
+  // same place, in the same batch, with the same marker. The legacy greedy pass re-cuts the whole
+  // prefix on every pass, so nothing is settled there to protect; it keeps the staleness ordering
+  // (superseded first, sticky last, larger first) that spends a single pass best.
   const plan = [];
   let remaining = totalBytes;
   if (remaining < guard.trigger) return plan;
@@ -466,14 +466,14 @@ export function planPruneStrict(rows, proto, guard) {
     // first. A batch is committed only while the request is still over the trigger, and the batch
     // itself is defined by accumulated saved bytes (not by where the total lands), so the same
     // leading candidates form the same batch — and the same markers — on every later turn until the
-    // post-batch total crosses the trigger again.
+    // post-batch total crosses the trigger again. Rows go in age order here (see above).
     let i = 0;
-    while (remaining >= guard.trigger && i < candidates.length) {
+    while (remaining >= guard.trigger && i < rawCandidates.length) {
       const batch = [];
       let saved = 0;
-      while (i < candidates.length && saved < guard.batchBytes) {
+      while (i < rawCandidates.length && saved < guard.batchBytes) {
         guard.spend(1);
-        const f = candidates[i++];
+        const f = rawCandidates[i++];
         if (!eligible(f, guard)) continue;
         const marker = markerFor(f, guard);
         if (marker === null) continue;
@@ -487,6 +487,10 @@ export function planPruneStrict(rows, proto, guard) {
     }
     return plan;
   }
+  // Legacy greedy pass (cacheAlign:false): staleness order, best-effort. Any failure in scoring
+  // falls back to the collector's row order, so scoring can never abort a prune.
+  let candidates = rawCandidates;
+  try { candidates = orderPruneCandidates(rawCandidates, rows, proto); } catch { candidates = rawCandidates; }
   for (const f of candidates) {
     guard.spend(1);
     if (remaining <= guard.target) break;

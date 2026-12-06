@@ -29,11 +29,15 @@
 //         when the 6-line probe finds nothing. The diff itself still verifies
 //         equality, so the entity only changes *which* candidates are tried,
 //         never what counts as a match.
-//       historyPrune — the prune plan is ordered by staleness score instead of
-//         pure row order: superseded first, still-current (sticky) last, size
-//         as a capped tiebreak, row order after that. A still-current large
-//         result is therefore pruned only when the batch cannot be filled with
-//         superseded content — kept longer, not kept forever.
+//       historyPrune — the LEGACY greedy pass (cacheAlign:false) orders its
+//         prune plan by staleness score instead of pure row order: superseded
+//         first, still-current (sticky) last, size as a capped tiebreak, row
+//         order after that. A still-current large result is therefore pruned
+//         only when that single pass cannot be filled with superseded content —
+//         kept longer, not kept forever. The cache-aligned batch path does NOT
+//         use the score: it commits candidates in row (age) order so a settled
+//         batch and its markers stay byte-identical across appended turns (see
+//         the `orderPruneCandidates` note below and squeeze.prune.js).
 //   - Fail-closed rules, in one place:
 //       * A supersession is same-entity AND same-shape: same file path (with
 //         range coverage for reads), the identical full command string, or
@@ -311,14 +315,14 @@ function resultSucceeded(row, proto) {
 // a prune. `candidates` are the `{ row, obj, key, bytes, ... }` records from
 // `collectResults`; `rows` is the request's row array; `proto` the protocol.
 //
-// The score is computed from the pristine inbound body, which only grows by
-// appends: a result becomes superseded only when a newer same-entity result
-// arrives, and that result stays in the request, so supersession is monotonic
-// — a field pruned in one turn stays pruned in the next, and the cache-aligned
-// batches keep the same leading candidates. The one bounded exception is the
-// sticky flip documented in the header (a ranged re-read of an entity whose
-// full copy was pruned brings that copy back for the turn the model works on
-// it).
+// This ordering is used only by the LEGACY greedy pass (cacheAlign:false). The
+// cache-aligned batch path must NOT use it: none of the score's inputs is
+// monotone while turns are appended (a later larger result raises size, a newer
+// same-entity result turns supersession on, the focal turn advances and flips
+// stickiness), so a candidate that already went out with a marker can be lifted
+// ahead of a still-waiting one, reorder the batch, and withdraw that marker — its
+// original text re-sent. The batch path commits in row order instead
+// (squeeze.prune.js `planPruneStrict`), which never moves a settled row.
 export function orderPruneCandidates(candidates, rows, proto) {
   if (!Array.isArray(candidates) || candidates.length < 2) return candidates;
   if (!Array.isArray(rows)) return candidates;

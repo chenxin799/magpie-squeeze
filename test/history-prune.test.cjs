@@ -24,14 +24,15 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("node:path");
+const { readFileSync } = require("node:fs");
 const { pathToFileURL } = require("node:url");
 
 const PRUNE = path.resolve(__dirname, "..", "squeeze.prune.js");
 const MW = path.resolve(__dirname, "..", "squeeze.middleware.js");
-let pruneHistory, onRequest, preparePrune;
+let pruneHistory, onRequest, preparePrune, planPruneStrict;
 
 test.before(async () => {
-  ({ pruneHistory, preparePrune } = await import(pathToFileURL(PRUNE).href));
+  ({ pruneHistory, preparePrune, planPruneStrict } = await import(pathToFileURL(PRUNE).href));
   ({ onRequest } = await import(pathToFileURL(MW).href));
 });
 
@@ -846,4 +847,134 @@ test("cache alignment is idempotent and never grows the request", () => {
   const snap = JSON.stringify(body);
   assert.equal(pruneHistory(body, "anthropic", opts), 0, "a second pass changes nothing");
   assert.equal(JSON.stringify(body), snap);
+});
+
+
+// ---------------------------------------------------------------------------
+// 9. Marker stickiness: a committed marker is never retracted (result sizes differ)
+// ---------------------------------------------------------------------------
+
+// The batch tests above use `ladder`, whose results are all the same size, so the staleness
+// score cannot reorder its candidates and the defect is invisible there. Real sessions mix
+// result sizes, and the batch path used to re-sort its candidates by that score on every turn.
+// None of the score's inputs is monotone as the conversation grows: a later, LARGER result
+// raises the size term, a newer same-entity result turns supersession on, and the focal turn
+// moves forward so stickiness flips. Any of them could lift an already-marked candidate out of
+// the watermark batch, withdrawing the marker and re-sending the original text. The fix commits
+// the batch in row (age) order, which never moves a settled row; the staleness score is kept for
+// the legacy greedy pass only. These tests build results of distinct sizes so the order can move.
+
+// A line-rich result of exactly `chars` characters (distinct sizes are exact, not approximate).
+function sized(tag, chars) {
+  const head = tag + " " + "x".repeat(40) + "\n";
+  const lines = [];
+  let n = head.length;
+  for (let i = 0; n < chars; i++) {
+    const line = `${tag} line ${i} value=${"y".repeat(24)}\n`;
+    lines.push(line);
+    n += line.length;
+  }
+  return (head + lines.join("")).slice(0, chars);
+}
+
+// Anthropic history: one Read call + result per `{ id, path, text }`, then a trailing current
+// (never-pruned) result so the last history row is a real prune candidate, as in `anth` above.
+function sizedBody(history) {
+  const messages = [{ role: "user", content: "go" }];
+  for (const r of history) {
+    messages.push({ role: "assistant",
+      content: [{ type: "tool_use", id: r.id, name: "Read", input: { file_path: r.path } }] });
+    messages.push({ role: "user",
+      content: [{ type: "tool_result", tool_use_id: r.id, is_error: false, content: r.text }] });
+  }
+  messages.push({ role: "assistant",
+    content: [{ type: "tool_use", id: "cur", name: "Read", input: { file_path: "/tmp/cur.js" } }] });
+  messages.push({ role: "user",
+    content: [{ type: "tool_result", tool_use_id: "cur", content: "current result" }] });
+  return { messages };
+}
+
+// row index -> its serialized form, for the rows that carry a prune marker.
+function markerRows(body) {
+  const out = new Map();
+  body.messages.forEach((m, i) => {
+    const s = JSON.stringify(m);
+    if (s.includes("[history pruned:")) out.set(i, s);
+  });
+  return out;
+}
+
+// Replay `turns` (each an array of history rows) and assert every marker committed in an earlier
+// turn still arrives in the same row, byte-identical. Returns the final marker map.
+function assertMarkersStick(turns, opts, label) {
+  let settled = new Map();
+  turns.forEach((history, t) => {
+    const body = sizedBody(history);
+    pruneHistory(body, "anthropic", opts);
+    const now = markerRows(body);
+    for (const [row, text] of settled) {
+      assert.ok(now.has(row), `${label}: turn ${t + 1} withdrew the marker in row ${row}`);
+      assert.equal(now.get(row), text, `${label}: turn ${t + 1} changed the marker in row ${row}`);
+    }
+    settled = new Map([...settled, ...now]);
+  });
+  return settled;
+}
+
+test("the shipped fixture: default options never withdraw a committed marker (size-driven)", () => {
+  // The exact reported reproduction. The fixture's results are all different sizes, and at the
+  // default trigger/batch a later, larger result (tu-4, 58495 bytes) outscored an already-marked
+  // one (tu-2, 54237 bytes) and displaced it at turn 6 — tu-2's marker was withdrawn and its
+  // 54,235-character original re-sent. Row-order batches keep every committed marker.
+  const fixture = JSON.parse(readFileSync(path.join(__dirname, "fixtures", "sanitized-session.json"), "utf8"));
+  const turns = Array.isArray(fixture) ? fixture : fixture.turns;
+  const rowOf = (rows, obj) => rows.findIndex((r) => Array.isArray(r.content) && r.content.includes(obj));
+  const idAt = (rows, i) => {
+    const c = rows[i].content;
+    return Array.isArray(c) && c[0] && c[0].tool_use_id ? c[0].tool_use_id : "row" + i;
+  };
+  const settled = new Map(); // row -> { id, marker }
+  turns.forEach((turn, t) => {
+    const body = clone(turn.body);
+    const guard = preparePrune(body, "anthropic", {});
+    const plan = planPruneStrict(body.messages, "anthropic", guard);
+    const marks = new Map(plan.map((e) => {
+      const row = rowOf(body.messages, e.obj);
+      return [row, { id: idAt(body.messages, row), marker: e.marker }];
+    }));
+    for (const [row, prev] of settled) {
+      assert.ok(marks.has(row), `turn ${t + 1}: marker on ${prev.id} was withdrawn`);
+      assert.equal(marks.get(row).marker, prev.marker, `turn ${t + 1}: marker on ${prev.id} changed`);
+    }
+    for (const [row, m] of marks) settled.set(row, m);
+  });
+  assert.ok(settled.size >= 4, "the fixture commits markers across the session");
+});
+
+test("a committed marker survives a later re-read that supersedes its entity", () => {
+  // trigger 50000, batch 20000: turn 2 commits {A, B}; turn 3 appends a re-read of C (same file,
+  // much larger) and one more result. Under the score-based batch the superseded C (+100) jumped
+  // ahead and pushed B out — B's marker was withdrawn. Row order keeps B marked.
+  const opts = { triggerBytes: 50000, batchBytes: 20000, minFieldBytes: 1024 };
+  const r = (id, path, chars) => ({ id, path: "/tmp/" + path + ".js", text: sized(id, chars) });
+  const base = [r("A", "a", 22000), r("B", "b", 22000), r("C", "c", 12000)];
+  const turns = [
+    base,
+    [...base, r("C2", "c", 48000)],
+    [...base, r("C2", "c", 48000), r("E", "e", 22000)],
+  ];
+  const settled = assertMarkersStick(turns, opts, "supersession");
+  assert.ok(settled.size >= 2, "A and B were both committed before C was re-read");
+});
+
+test("a committed marker stays byte-identical while the watermark holds across turns", () => {
+  // trigger 50000, batch 40000: the turn-3 larger result (40000) and the turn-5 larger result
+  // (56000) both raise the size term past what turn 3 committed, and the score-based batch
+  // withdrew a marker at turn 4. Row order keeps the committed prefix.
+  const opts = { triggerBytes: 50000, batchBytes: 40000, minFieldBytes: 1024 };
+  const sizes = [20000, 16000, 40000, 12000, 56000, 8000];
+  const turns = sizes.map((_, t) =>
+    sizes.slice(0, t + 1).map((s, i) => ({ id: "r" + i, path: "/tmp/r" + i + ".js", text: sized("r" + i, s) })));
+  const settled = assertMarkersStick(turns, opts, "walker");
+  assert.ok(settled.size >= 2, "several markers were committed along the way");
 });
