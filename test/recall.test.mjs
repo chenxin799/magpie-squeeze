@@ -404,6 +404,44 @@ async function logAndRewrite(t, body, options) {
   return { dir, live };
 }
 
+// The log and the stub are written by two different processes, and the second one cannot read
+// disk: the middleware is synchronous and never sees what the hook managed to store. So when the
+// log is unavailable, every [recall: ...] token the middleware stamps is unresolvable — the stub
+// says the original was kept and recall returns not found. That state cannot be prevented from
+// the hook's side, so the contract is that it is *reported*: the request still goes through
+// byte-identical, and one stable line names the consequence. This is the observable half of the
+// known limit documented in README (recall, "Known limit: the log can be unavailable").
+test("hook: an unwritable log reports the dangling tokens instead of hiding them", async (t) => {
+  // Point the log root under a regular file so mkdir fails with ENOTDIR, as the output-recall
+  // store's own failure test does.
+  const blocker = path.join(tmpStore(t), "afile");
+  fs.writeFileSync(blocker, "not a directory");
+  const dir = path.join(blocker, "prune-log");
+  withHome(t, dir);
+  const body = twoTurnBody("file content\n" + BIG("f", 5000), { file_path: "/src/app.js" }, "Read");
+  const pristine = clone(body);
+  const errors = [];
+  const realError = console.error;
+  console.error = (...args) => { errors.push(args.join(" ")); };
+  try {
+    // Never throws into the request path, and the body is untouched (the hook only logs).
+    await hookOnRequest(body, { protocol: "anthropic", options: { recall: true } });
+  } finally {
+    console.error = realError;
+  }
+  assert.deepEqual(body, pristine, "the request is byte-identical when the log cannot be written");
+  assert.ok(errors.some((l) => l.startsWith("squeeze(hooks): recall log unavailable — stubs will carry tokens that cannot be resolved: ")),
+    "a stable, greppable line reports the consequence: " + JSON.stringify(errors));
+  assert.match(errors.join("\n"), /ENOTDIR/, "the cause is included");
+  // And the consequence is real: the middleware still writes a token, and it does not resolve.
+  const live = clone(pristine);
+  middlewareOnRequest(live, { protocol: "anthropic",
+    options: { historyPrune: { triggerBytes: 1024, targetBytes: 0, minFieldBytes: 256 }, historyTrim: false, toolDedupe: false } });
+  const labels = tokenLabelsIn(live);
+  assert.ok(labels.length >= 1, "the middleware marked the pruned field");
+  for (const label of labels) assert.equal(readRecord(dir, label), null, "the token has no record behind it");
+});
+
 test("e2e: historyPrune marker carries a recall token that recovers the original", async (t) => {
   const original = "file content\n" + BIG("f", 5000);
   const body = twoTurnBody(original, { file_path: "/src/app.js" }, "Read");

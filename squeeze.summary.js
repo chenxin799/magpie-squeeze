@@ -206,27 +206,37 @@ function rowHasSigned(row, proto) {
   return false;
 }
 
+// `is_error` as every protocol here means it: absent is a success, an explicit `false` is a
+// success, and anything else — `true`, a number, a string, any other truthy value a host might
+// send — is an error. This is the same rule squeeze.prune.protocol.js applies to the field
+// (`v !== false` is a failure) and the one the anthropic branch below already used; comparing
+// with `=== true` instead silently let `1` and `"true"` through as successes.
+function isErrorFlag(value) {
+  return value !== undefined && value !== false;
+}
+
 // Whether a row carries an error result. The recall enumerator never logs these
 // (squeeze.text.js visitText skips them), so the span must never delete one: a span that
 // swallowed an error would destroy text the log holds no original of, and the checkpoint would
 // still claim the originals are recoverable. Anthropic marks it `is_error`, the chat prototype
 // marks it on the tool row / the Gemini response envelope, and the Responses protocol uses
 // `is_error` or a non-"completed" status — the same shapes collectRecallEntries and
-// squeeze.snapshots.js treat as failures.
+// squeeze.snapshots.js treat as failures. All three `is_error` branches use the same value rule;
+// the responses `status` check has no chat counterpart, since a `status` on a chat row is an
+// unrelated payload field there and reading it as a failure would stop spans that are fine.
 function rowHasErrorResult(row, proto) {
   if (!row || typeof row !== "object") return false;
   if (proto === "anthropic") {
     if (!Array.isArray(row.content)) return false;
     for (const b of row.content) {
-      if (b && typeof b === "object" && b.type === "tool_result"
-        && b.is_error !== undefined && b.is_error !== false) return true;
+      if (b && typeof b === "object" && b.type === "tool_result" && isErrorFlag(b.is_error)) return true;
     }
     return false;
   }
-  if (proto === "chat") return row.role === "tool" && row.is_error === true;
+  if (proto === "chat") return row.role === "tool" && isErrorFlag(row.is_error);
   if (proto === "responses") {
     if (row.type !== "function_call_output" && row.type !== "custom_tool_call_output") return false;
-    return row.is_error === true || (row.status !== undefined && row.status !== "completed");
+    return isErrorFlag(row.is_error) || (row.status !== undefined && row.status !== "completed");
   }
   if (proto === "gemini" && Array.isArray(row.parts)) {
     for (const p of row.parts) {
@@ -417,13 +427,17 @@ export function validateSummary(text, spanChars, opts) {
 // the request byte-identical. The splice starts at span.start — after any leading
 // system/developer rows — and this function itself refuses a span containing a system or
 // developer row, so no caller can delete a system prompt or developer instructions
-// through it even with a hand-built span.
+// through it even with a hand-built span. It refuses a span containing an error result for
+// the same reason: its text is never in the recall log, so the splice would be a loss the
+// checkpoint header denies. selectSpan already stops there; this keeps the guard at the
+// write itself, whichever caller built the span.
 export function applySummary(body, proto, span, checkpoint) {
   const rows = rowsOf(body, proto);
   if (!rows || !span || !Number.isSafeInteger(span.start) || !Number.isSafeInteger(span.end)
     || span.start < 0 || span.end <= span.start || span.end > rows.length) return false;
   for (let i = span.start; i < span.end; i++) {
     if (isProtectedRow(rows[i], proto)) return false;
+    if (rowHasErrorResult(rows[i], proto)) return false;
   }
   rows.splice(span.start, span.end - span.start, checkpoint);
   return true;

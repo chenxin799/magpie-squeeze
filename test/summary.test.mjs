@@ -627,6 +627,132 @@ test("S3: the span ends at an error result on every protocol that marks one", ()
   assert.ok(!gemSpan || gemSpan.end <= 2, "span stops before the error response, got " + JSON.stringify(gemSpan));
 });
 
+// The is_error field is a value, not a boolean literal: hosts send `true`, and some send `1` or
+// "true". The first version of rowHasErrorResult compared `=== true` on chat and responses (only
+// anthropic read it as a value), so a truthy non-boolean flag there did not stop the span — and a
+// short error text is never in the recall log (the enumerator skips fields under minLogChars), so
+// the span deleted it with no way back. All three branches now share one rule: absent or false is
+// success, anything else is an error. `status` stays responses-only: on a chat row it is an
+// unrelated payload field and reading it as a failure would stop spans that are fine.
+test("S3: is_error is a value on every protocol — truthy non-booleans stop the span too", () => {
+  const opts = resolveSummarizeOptions(TINY_WINDOW);
+  const chat = (flag) => ({ model: "m", messages: [
+    { role: "system", content: "sys" },
+    { role: "user", content: "u0 " + "u".repeat(300) },
+    { role: "assistant", content: null,
+      tool_calls: [{ id: "t", function: { name: "Bash", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "t", ...(flag === undefined ? {} : { is_error: flag }), content: "tool output " + "t".repeat(500) },
+    { role: "user", content: "u1 " + "u".repeat(300) },
+    { role: "assistant", content: "a1 " + "a".repeat(2600) },
+    { role: "user", content: "current" },
+  ] });
+  const responses = (flag) => ({ model: "m", input: [
+    { type: "message", role: "user", content: [{ type: "input_text", text: "u0 " + "u".repeat(300) }] },
+    { type: "function_call", call_id: "c", name: "Bash", arguments: "{}" },
+    { type: "function_call_output", call_id: "c", output: "out " + "o".repeat(600), ...(flag === undefined ? {} : { is_error: flag }) },
+    { type: "message", role: "user", content: [{ type: "input_text", text: "u1 " + "u".repeat(300) }] },
+    { type: "message", role: "assistant", content: [{ type: "output_text", text: "a1 " + "a".repeat(2600) }] },
+    { type: "message", role: "user", content: [{ type: "input_text", text: "current" }] },
+  ] });
+  for (const [proto, mk, controlEnd, errorRow] of [
+    ["chat", chat, 4, 3],
+    ["responses", responses, 3, 2],
+  ]) {
+    // Controls: no flag and an explicit false are successes, so the span still covers the row.
+    for (const flag of [undefined, false]) {
+      const body = mk(flag);
+      const span = selectSpan(body, proto, opts, measureRequest(body, proto));
+      assert.ok(span && span.end >= controlEnd,
+        `${proto} is_error=${String(flag)}: a success row must stay coverable, got ` + JSON.stringify(span));
+    }
+    // Any other value is an error: the span stops before that row.
+    for (const flag of [true, 1, "true"]) {
+      const body = mk(flag);
+      const span = selectSpan(body, proto, opts, measureRequest(body, proto));
+      assert.ok(span && span.end <= errorRow,
+        `${proto} is_error=${JSON.stringify(flag)}: span must stop before row ${errorRow}, got ` + JSON.stringify(span));
+    }
+  }
+  // A chat row's `status` is not an error signal (responses-only field).
+  const chatStatus = chat(undefined);
+  chatStatus.messages[3].status = "failed";
+  const s = selectSpan(chatStatus, "chat", opts, measureRequest(chatStatus, "chat"));
+  assert.ok(s && s.end >= 4, "a chat row's status must not stop the span, got " + JSON.stringify(s));
+});
+
+// The loss the shape check was meant to prevent, end to end and with the geometry that triggers
+// it: the error row sits inside the summarizable history (not in the retained tail, where
+// retainTurns alone would stop the span), its text is under minLogChars so the recall enumerator
+// never stores it, and the flag is the non-boolean form the old check let through.
+function shortErrorBody(proto, flag, errText) {
+  if (proto === "chat") {
+    return { model: "m", messages: [
+      { role: "system", content: "sys" },
+      { role: "user", content: "u0 " + "u".repeat(300) },
+      { role: "assistant", content: null,
+        tool_calls: [{ id: "t", function: { name: "Read", arguments: "{\"file_path\":\"/gone\"}" } }] },
+      { role: "tool", tool_call_id: "t", is_error: flag, content: errText },
+      { role: "user", content: "u1 " + "u".repeat(300) },
+      { role: "assistant", content: "a1 " + "a".repeat(2600) },
+      { role: "user", content: "current" },
+    ] };
+  }
+  // The row the span must spare is the error output itself. With retainTurns=1 the boundary cut
+  // lands after it, so without the error check the span would cover it — that is the geometry
+  // that exercises the check rather than the turn cut.
+  return { model: "m", input: [
+    { type: "message", role: "user", content: [{ type: "input_text", text: "u0 " + "u".repeat(300) }] },
+    { type: "message", role: "assistant", content: [{ type: "output_text", text: "a0 " + "a".repeat(2600) }] },
+    { type: "function_call", call_id: "c", name: "Read", arguments: "{}" },
+    { type: "function_call_output", call_id: "c", is_error: flag, output: errText },
+    { type: "message", role: "user", content: [{ type: "input_text", text: "u1 " + "u".repeat(300) }] },
+    { type: "message", role: "assistant", content: [{ type: "output_text", text: "a1 " + "a".repeat(2600) }] },
+    { type: "message", role: "user", content: [{ type: "input_text", text: "current" }] },
+  ] };
+}
+
+test("S3: a short error result with a non-boolean is_error survives byte-identical", async () => {
+  // 21 chars, under the recall enumerator's minLogChars (64): nothing to recover from.
+  const errText = "ENOENT: no such file";
+  assert.ok(errText.length < 64, "the fixture must stay under minLogChars");
+  const opts = resolveSummarizeOptions(TINY_WINDOW);
+  for (const [proto, errorRow] of [["chat", 3], ["responses", 3]]) {
+    for (const flag of [1, "true", true]) {
+      const body = shortErrorBody(proto, flag, errText);
+      const rows = proto === "chat" ? body.messages : body.input;
+      const errorRowJSON = JSON.stringify(rows[errorRow]);
+      const span = selectSpan(body, proto, opts, measureRequest(body, proto));
+      assert.ok(span && span.end <= errorRow,
+        `${proto} is_error=${JSON.stringify(flag)}: span must not reach the error row, got ` + JSON.stringify(span));
+      const res = await runSummarization(body, { protocol: proto,
+        options: { summarize: TINY_WINDOW, recall: true }, summarize: stubFn });
+      assert.equal(res.applied, true, `${proto} is_error=${JSON.stringify(flag)}: the rows before the error still summarize`);
+      // The error row is the checkpoint's next row, byte-identical, text intact.
+      assert.equal(JSON.stringify(rows[res.spanStart + 1]), errorRowJSON,
+        `${proto} is_error=${JSON.stringify(flag)}: the error row must survive byte-identical`);
+      assert.ok(JSON.stringify(body).includes(errText), "the error text is still in the request");
+    }
+  }
+});
+
+// The guard also has to hold at the splice itself: a caller that builds a span by hand (a future
+// stage, a test, a plugin) must not be able to delete an error row through applySummary, exactly
+// as a hand-built span cannot delete a system row.
+test("S3: applySummary refuses a hand-built span that contains an error row", () => {
+  const checkpoint = buildCheckpointRow("chat", "summary text",
+    { spanStart: 1, spanEnd: 2, spanChars: 500, recallOn: true });
+  const body = shortErrorBody("chat", 1, "ENOENT: no such file");
+  const before = JSON.stringify(body);
+  // Row 0 is the system row, so both spans below start after it: the refusal can only come from
+  // the error row, not from the existing system/developer guard.
+  assert.equal(applySummary(body, "chat", { start: 1, end: 4 }, checkpoint), false,
+    "a span swallowing the error row is refused");
+  assert.equal(JSON.stringify(body), before, "and the body is untouched");
+  // A span that stops before it is still accepted, so the refusal is about the error row only.
+  assert.equal(applySummary(body, "chat", { start: 1, end: 3 }, checkpoint), true);
+  assert.ok(JSON.stringify(body).includes("ENOENT: no such file"), "the error row survived the accepted splice");
+});
+
 // --- S3: a checkpoint that grows the wire is refused -------------------------------
 
 // The acceptance rule was "summary chars < span chars", but what ships is the checkpoint ROW:

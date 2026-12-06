@@ -70,9 +70,27 @@ function logRecallCandidates(body, ctx, o, start) {
   if (!fresh.length) return;
   let session = null;
   try { session = ctx.session == null ? null : String(ctx.session).slice(0, 128); } catch { session = null; }
+  // A log that cannot be written does not fail the request — but it is NOT silent either. The
+  // middleware is synchronous and cannot read disk, so it stamps "[recall: ...]" from this same
+  // enumeration whatever happened here: every candidate that did not reach the log is a token
+  // the model or the operator will not be able to resolve, and the stub around it still claims
+  // the original was kept. That state cannot be prevented from this side of the process
+  // boundary (see README, "Known limit: the log can be unavailable"), so it is reported.
+  let result;
   try {
-    appendEntries(root, fresh, opts, session);
-  } catch { /* log failure must never fail the request */ }
+    result = appendEntries(root, fresh, opts, session);
+  } catch (e) {
+    const why = e && e.message ? e.message : String(e);
+    console.error("squeeze(hooks): recall log unavailable — stubs will carry tokens that cannot be resolved: " + why);
+    return;
+  }
+  // appendEntries swallows per-entry write failures into its counters, so a partial append is
+  // the same user-visible loss as a throw and is reported the same way.
+  const missing = fresh.length - (result && Number.isSafeInteger(result.appended) ? result.appended : 0);
+  if (missing > 0) {
+    console.error("squeeze(hooks): recall log incomplete — " + missing + " of " + fresh.length
+      + " originals were not stored; stubs will carry tokens that cannot be resolved");
+  }
   if (o.debug) console.log(`squeeze(hooks): recall logged ${fresh.length} candidates`);
 }
 
