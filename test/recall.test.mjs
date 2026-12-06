@@ -823,3 +823,37 @@ test("hook: a role:function result is stored and its stub token resolves", async
   await hookOnRequest(make(), { protocol: "chat", options: { recall: true } });
   assert.ok(storeStats(dir).records >= 1, "the function row's text was stored");
 });
+
+// --- the hook's budget early return is reported -------------------------------------
+
+test("hook: exhausting the hook budget reports the dangling tokens instead of returning silently", async (t) => {
+  const dir = tmpStore(t);
+  withHome(t, dir);
+  const body = twoTurnBody("file content\n" + BIG("f", 5000), { file_path: "/src/app.js" }, "Read");
+  const pristine = clone(body);
+  const errors = [];
+  const realError = console.error;
+  // The guard reads performance.now() - start, where `start` is the hook's first read. Advancing the
+  // clock after that first read is exactly "this hook arrived late".
+  const realNow = performance.now;
+  let reads = 0;
+  console.error = (...args) => { errors.push(args.join(" ")); };
+  performance.now = () => { reads++; return realNow.call(performance) + (reads > 1 ? 500 : 0); };
+  try {
+    await hookOnRequest(body, { protocol: "anthropic", options: { recall: true } });
+  } finally {
+    performance.now = realNow;
+    console.error = realError;
+  }
+  assert.deepEqual(body, pristine, "the request is untouched");
+  assert.ok(errors.some((l) => l.startsWith("squeeze(hooks): recall log skipped (hook budget exhausted) — stubs will carry tokens that cannot be resolved")),
+    "the skip is reported, not silent: " + JSON.stringify(errors));
+  assert.equal(storeStats(dir).records, 0, "nothing was logged in the skipped pass");
+  // And the middleware still writes tokens that now have no record: that is what the line warns about.
+  const live = clone(pristine);
+  middlewareOnRequest(live, { protocol: "anthropic",
+    options: { historyPrune: { triggerBytes: 1024, targetBytes: 0, minFieldBytes: 256 }, historyTrim: false, toolDedupe: false } });
+  const labels = tokenLabelsIn(live);
+  assert.ok(labels.length >= 1, "the middleware marked the field anyway");
+  for (const label of labels) assert.equal(readRecord(dir, label), null, "and the token does not resolve");
+});

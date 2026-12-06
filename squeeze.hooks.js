@@ -58,7 +58,14 @@ function bytesOf(b64) {
 function logRecallCandidates(body, ctx, o, start) {
   const opts = resolveRecallOptions(o.recall);
   if (!opts.enabled) return;
-  if (performance.now() - start > 400) return; // leave the hook's budget for images
+  if (performance.now() - start > 400) {
+    // Leave the hook's budget for images — but say so. The middleware cannot read this decision
+    // and stamps [recall: ...] from its own enumeration anyway, so skipping the log here leaves
+    // tokens with no record behind them: the same user-visible state as an unwritable log, and
+    // the same line, so one grep finds every request whose pruning stopped being recoverable.
+    console.error("squeeze(hooks): recall log skipped (hook budget exhausted) — stubs will carry tokens that cannot be resolved");
+    return;
+  }
   let entries;
   try { entries = collectRecallEntries(body, ctx.protocol, o); } catch { return; }
   if (!entries.length) return;
