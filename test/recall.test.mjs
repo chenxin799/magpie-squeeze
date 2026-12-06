@@ -431,6 +431,59 @@ test("e2e: historyTrim cut carries a recall token that recovers the original", a
   assert.equal(readRecord(dir, labels[0]).text, original);
 });
 
+// The hook's per-request budget and the middleware's tokens have to agree, or a stub claims an
+// original the log does not hold. The defect: the hook charged every candidate against a 1 MiB
+// budget, including the ones already on disk, so once the oldest 1 MiB had been logged its
+// successors were re-pushed outside the budget on every later turn and never recorded at all —
+// while the middleware kept writing their [recall: ...] token. The test builds exactly that
+// shape: three results, the first two alone over 1 MiB, the third small and behind them, and
+// asserts that every token in the rewritten request resolves, on this turn and the next.
+test("e2e: S2 — every [recall: ...] token in the rewrite names a record the disk holds", async (t) => {
+  const dir = tmpStore(t);
+  withHome(t, dir);
+  const texts = [
+    "document one\n" + BIG("a", 600000),
+    "document two\n" + BIG("b", 600000),
+    "document three\n" + BIG("c", 400000),
+  ];
+  const paths = ["/f0.js", "/f1.js", "/f2.js"];
+  const body = { messages: [{ role: "user", content: "go" }] };
+  for (let i = 0; i < texts.length; i++) {
+    body.messages.push({ role: "assistant",
+      content: [{ type: "tool_use", id: "c" + i, name: "Read", input: { file_path: paths[i] } }] });
+    body.messages.push({ role: "user",
+      content: [{ type: "tool_result", tool_use_id: "c" + i, content: texts[i] }] });
+  }
+  body.messages.push({ role: "assistant", content: "done" }, { role: "user", content: "current" });
+  const options = { historyPrune: { triggerBytes: 1024, targetBytes: 0, minFieldBytes: 256 },
+    historyTrim: false, toolDedupe: false };
+  // Turn one: the hook sees the pristine body, the middleware rewrites its copy.
+  const logged = await hookOnRequest(clone(body), { protocol: "anthropic", options: { recall: true } });
+  assert.equal(logged, undefined, "no images: the hook reports nothing to hand back");
+  const stored = new Set(storeStats(dir).records ? listRecords(dir, { limit: 512 }).map((m) => m.label) : []);
+  assert.equal(stored.size, texts.length, "all three candidates are on disk, not just the first 1 MiB");
+  const live = clone(body);
+  middlewareOnRequest(live, { protocol: "anthropic", options });
+  const labels = tokenLabelsIn(live);
+  assert.ok(labels.length >= 2, "the middleware marked the pruned results it did prune");
+  // The invariant under test, checked against the disk rather than against a notion of order.
+  for (const label of labels) {
+    const rec = readRecord(dir, label);
+    assert.ok(rec, "token without a record: " + label);
+    assert.ok(texts.includes(rec.text), "the record is the original it replaces");
+  }
+  // Turn two: the same history again. Nobody is logged twice (the store is append-only) and the
+  // tokens still resolve — the old budget starved candidates 3 on every turn, not only the first.
+  const before = storeStats(dir).records;
+  await hookOnRequest(clone(body), { protocol: "anthropic", options: { recall: true } });
+  assert.equal(storeStats(dir).records, before, "re-logging the same originals appends nothing");
+  const live2 = clone(body);
+  middlewareOnRequest(live2, { protocol: "anthropic", options });
+  for (const label of tokenLabelsIn(live2)) {
+    assert.ok(readRecord(dir, label), "turn two token without a record: " + label);
+  }
+});
+
 test("e2e: snapshotFold marker carries a recall token that recovers the older snapshot", async (t) => {
   const older = "old file\n" + BIG("o", 3000);
   const newer = "new file\n" + BIG("n", 3000);
