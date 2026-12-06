@@ -39,7 +39,7 @@
 //     trim, or a custom slim head length. The marker's target still survives under a weak
 //     pin — as head + recall token, with the full original in the append-only log — it is
 //     the whole original that stops being re-sent, not the evidence.
-import { signed, visitText, isProseError } from "./squeeze.text.js";
+import { signed, visitText, isProseError, geminiEnvelopeFailed } from "./squeeze.text.js";
 import { hasProtectedFields, isPinnedField } from "./squeeze.prune.js";
 import { hasRewriteMarker } from "./squeeze.chunks.js";
 import { recallLabelFor, recallTokenForField } from "./squeeze.recall.js";
@@ -360,7 +360,10 @@ function collect(rows, proto, minBytes) {
           // An explicit id pairs by id; otherwise position pairs it with the same row's calls.
           const call = typeof fr.id === "string" && fr.id ? calls.get(fr.id) : pending[pendingIndex++];
           if (!call) continue;
-          const failed = fr.response.error != null;
+          // A failed envelope is neither a snapshot nor a superseder. The rule is shared with
+          // visitText and the recall enumerator (squeeze.text.js geminiEnvelopeFailed), so a
+          // result this stage would fold is exactly a result the log holds.
+          const failed = geminiEnvelopeFailed(fr.response);
           for (const key of ["output", "result", "content", "stdout"]) {
             if (typeof fr.response[key] === "string") {
               add(i, item, fr.response, key, fr.response[key], call, failed);

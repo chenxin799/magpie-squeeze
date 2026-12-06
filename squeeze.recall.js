@@ -13,7 +13,7 @@
 // re-parse into fresh objects).
 
 import { hasRewriteMarker } from "./squeeze.chunks.js";
-import { isChatResultRow, utf8Bytes, visitText } from "./squeeze.text.js";
+import { isChatResultRow, geminiEnvelopeFailed, utf8Bytes, visitText } from "./squeeze.text.js";
 
 export const RECALL_TOKEN_RE = / \[recall: ([^\]\s]+)\]/;
 export const RECALL_LABEL_RE = /^[A-Za-z0-9._\-/:]+#[0-9a-f]{16}$/;
@@ -176,6 +176,11 @@ const IDENTITY_KEYS = new Set(["id", "tool_use_id", "call_id", "name", "tool", "
 function rowsOf(body, proto) {
   if (!body || typeof body !== "object") return null;
   if (proto === "responses") return Array.isArray(body.input) ? body.input : null;
+  // Gemini keeps the history in `contents`, not `messages`. Without this branch the enumerator
+  // returned null for every gemini request, so the hook logged nothing while snapshotFold still
+  // replaced fields with `[stale snapshot: ...]` markers: a gemini request's pruned originals were
+  // never recoverable. Same shape as squeeze.summary.js rowsOf, so both walks see one request.
+  if (proto === "gemini") return Array.isArray(body.contents) ? body.contents : null;
   return Array.isArray(body.messages) ? body.messages : null;
 }
 
@@ -371,7 +376,9 @@ function collectEntries(body, proto, options) {
         if (!part || typeof part !== "object") continue;
         const fr = part.functionResponse != null ? part.functionResponse : part.function_response;
         if (!fr || typeof fr !== "object" || !fr.response || typeof fr.response !== "object") continue;
-        if (fr.response.error != null) continue;
+        // Same failure rule as visitText above: a failed envelope is never logged, so a row that
+        // carries one is text the log does not hold (spanRecallCoverage then refuses it).
+        if (geminiEnvelopeFailed(fr.response)) continue;
         for (const k of Object.keys(fr.response)) {
           if (typeof fr.response[k] === "string") push(fr.response, k, fr.response[k], hint, false, i);
         }

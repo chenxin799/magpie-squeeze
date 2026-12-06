@@ -746,3 +746,49 @@ test("tools: recall_history / list_labels / search_history against a seeded log"
   const bad = await plugin.tool.search_history.execute({ keyword: "x" });
   assert.equal(bad.error, "keyword must be 2-200 characters");
 });
+
+// --- gemini is inside the log; legacy role:"function" is tool text ------------------
+
+// The enumerator's rowsOf had no `contents` branch, so every gemini request enumerated zero
+// entries while snapshotFold still replaced fields with markers: the pruning was irreversible.
+test("enumerator: gemini contents are walked and their functionResponse text labelled", () => {
+  const out = "gz " + BIG("g", 500);
+  const body = { contents: [
+    { role: "user", parts: [{ text: "go" }] },
+    { role: "model", parts: [{ functionCall: { name: "Read", args: { file_path: "/src/app.js" } } }] },
+    { role: "user", parts: [{ functionResponse: { name: "Read", response: { output: out } } }] },
+    { role: "model", parts: [{ text: "done" }] },
+    { role: "user", parts: [{ text: "current" }] },
+  ] };
+  const entries = collectRecallEntries(body, "gemini", { recall: true });
+  const e = entries.find((x) => x.text === out);
+  assert.ok(e, "gemini functionResponse text is enumerated");
+  assert.equal(e.row, 2, "the entry names the row it came from");
+  assert.equal(e.label, labelFor({ text: out, tool: "Read", path: "/src/app.js" }));
+});
+
+test("hook: a gemini request stores its originals, so a fold marker resolves", async (t) => {
+  const dir = tmpStore(t);
+  withHome(t, dir);
+  // A realistic multi-line read: snapshot folding only pays for a field whose marker is shorter
+  // than the original, which a single 500-char line does not satisfy.
+  const out = "# app.js\n" + Array.from({ length: 120 }, (_, i) => `line ${i} = ${"v".repeat(20)}`).join("\n");
+  const make = () => ({ contents: [
+    { role: "user", parts: [{ text: "go" }] },
+    { role: "model", parts: [{ functionCall: { name: "Read", args: { file_path: "/src/app.js" } } }] },
+    { role: "user", parts: [{ functionResponse: { name: "Read", response: { output: out } } }] },
+    { role: "model", parts: [{ functionCall: { name: "Read", args: { file_path: "/src/app.js" } } }] },
+    { role: "user", parts: [{ functionResponse: { name: "Read", response: { output: out + "\n// v2" } } }] },
+    { role: "model", parts: [{ text: "done" }] },
+    { role: "user", parts: [{ text: "current" }] },
+  ] });
+  await hookOnRequest(make(), { protocol: "gemini", options: { recall: true } });
+  assert.ok(storeStats(dir).records >= 1, "the hook wrote the gemini original");
+  const live = make();
+  middlewareOnRequest(live, { protocol: "gemini", options: { recall: true } });
+  const tokens = tokenLabelsIn(live);
+  assert.ok(tokens.length >= 1, "the gemini field was folded with a token");
+  for (const label of tokens) {
+    assert.ok(readRecord(dir, label), "every gemini token resolves: " + label);
+  }
+});

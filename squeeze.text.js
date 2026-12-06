@@ -93,6 +93,31 @@ export function isChatResultRow(row) {
   return row.role === "function" && typeof row.content === "string";
 }
 
+// Whether a Gemini functionResponse envelope reports a failure. The old test was `error != null`
+// alone, which missed every failure a host spells any other way, and the three readers that took
+// it as "this result is verbatim, never logged, never a superseder" (visitText, the recall
+// enumerator, the snapshot fold) disagreed with each other whenever a host used one of those
+// spellings. One rule is shared here so they cannot drift: an explicit error (anything but `false`),
+// `ok:false` / `success:false`, a status that is not a success word, and a non-zero exit code.
+const ENVELOPE_OK_STATUS = new Set(["success", "ok", "passed", "completed", "succeeded"]);
+export function geminiEnvelopeFailed(resp) {
+  if (!resp || typeof resp !== "object" || Array.isArray(resp)) return false;
+  if (resp.error != null && resp.error !== false) return true;
+  if (resp.ok === false || resp.success === false) return true;
+  if (typeof resp.status === "string" && !ENVELOPE_OK_STATUS.has(resp.status.toLowerCase())) return true;
+  for (const k of ["exit_code", "exitCode", "returncode", "return_code"]) {
+    if (resp[k] !== undefined && resp[k] !== null && resp[k] !== 0 && resp[k] !== "0") return true;
+  }
+  // A nested structured failure (`payload: { error: … }`) is a payload, not tool text: the
+  // enumerator only logs the flat text fields, so a failure hidden inside one is not recoverable
+  // and must not be treated as a success either.
+  for (const k of ["payload", "detail", "details"]) {
+    const v = resp[k];
+    if (v && typeof v === "object" && !Array.isArray(v) && (v.error != null && v.error !== false)) return true;
+  }
+  return false;
+}
+
 // 历史和本轮用同一规则枚举文本，保留签名块、错误与结构化元数据。
 export function visitText(item, proto, steps, emit) {
   // Charge each field as it is enumerated so a caller can bound the whole pass by the shared budget;
@@ -108,7 +133,7 @@ export function visitText(item, proto, steps, emit) {
       if (typeof p.text === "string") emit(p, "text", false);
       const fn = p.functionResponse || p.function_response;
       const r = fn && fn.response;
-      if (!r || typeof r !== "object" || r.error != null) continue;
+      if (!r || typeof r !== "object" || geminiEnvelopeFailed(r)) continue;
       for (const key of ["output", "result", "content", "stdout"]) {
         if (typeof r[key] === "string") emit(r, key, true);
       }

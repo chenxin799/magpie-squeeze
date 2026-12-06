@@ -40,7 +40,7 @@
 // runtime capability it needs is setTimeout, for the summarizer deadline — it never runs
 // in moejs (the middleware is sync and never imports it).
 
-import { cloneBody, isChatResultRow, signed, visitText } from "./squeeze.text.js";
+import { cloneBody, isChatResultRow, geminiEnvelopeFailed, signed, visitText } from "./squeeze.text.js";
 import { labelFor, resolveRecallOptions, spanRecallCoverage } from "./squeeze.recall.js";
 
 export const SUMMARY_MARKER = "[squeeze summary";
@@ -242,7 +242,7 @@ function rowHasErrorResult(row, proto) {
     for (const p of row.parts) {
       if (!p || typeof p !== "object") continue;
       const fn = p.functionResponse != null ? p.functionResponse : p.function_response;
-      if (fn && fn.response && typeof fn.response === "object" && fn.response.error != null) return true;
+      if (fn && fn.response && typeof fn.response === "object" && geminiEnvelopeFailed(fn.response)) return true;
     }
   }
   return false;

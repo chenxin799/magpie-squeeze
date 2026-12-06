@@ -1008,6 +1008,26 @@ test("coverage: a row carrying an already-rewritten marker ends the span", () =>
 
 // gemini: the enumerator had no `contents` branch, so nothing gemini was ever logged.
 
+test("gemini: the recall enumerator walks contents and the hook stores the original", async () => {
+  const entries = collectRecallEntries(geminiToolBody(), "gemini", { recall: true });
+  assert.ok(entries.length > 0, "gemini rows are enumerable");
+  assert.ok(entries.every((e) => typeof e.row === "number"), "each entry names its row");
+});
+
+test("gemini: a non-success envelope stops the span (payload.error / ok:false / status)", () => {
+  const opts = resolveSummarizeOptions(TINY_WINDOW);
+  for (const resp of [
+    { output: "x".repeat(400), payload: { error: { code: 500 } } },
+    { output: "x".repeat(400), ok: false },
+    { output: "x".repeat(400), status: "failed" },
+    { output: "x".repeat(400), error: "boom" },
+  ]) {
+    const body = geminiToolBody(resp);
+    const span = selectSpan(body, "gemini", opts, measureRequest(body, "gemini"));
+    assert.ok(!span || span.end <= 3, "envelope failure stops the span: " + JSON.stringify(resp));
+  }
+});
+
 // --- fixtures for the coverage/gemini/role:"function" tests above -------------------
 
 function geminiToolBody(resp = { output: "out " + "o".repeat(400) }) {
