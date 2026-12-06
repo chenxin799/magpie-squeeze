@@ -536,6 +536,158 @@ test("validateSummary: rejects non-strings, over-cap and not-shorter summaries",
   assert.equal(validateSummary("short summary", 1000, opts).ok, true);
 });
 
+// --- S3: error results are never inside a span ------------------------------------
+
+// An error result is never logged by the recall enumerator (visitText skips it), so a span that
+// deleted one would lose text the log has no original of, while the checkpoint still says the
+// originals are recoverable. The span must end at the first error result and the row must survive
+// byte-identical; the successful rows before it are still summarized.
+test("S3: an anthropic error result is never deleted by a span; the rows before it still are", async () => {
+  // Turn 2's tool_result carries an is_error marker; the span would have covered it whole.
+  const body = anthBody({ turns: 3, proseChars: 8000, toolChars: 2000 });
+  const errorText = "Traceback (most recent call last):\n  File \"/app/run.py\", line 3\nRuntimeError: boom";
+  const errorRow = 7;
+  body.messages[errorRow].content[0].is_error = true;
+  body.messages[errorRow].content[0].content = [{ type: "text", text: errorText }];
+  const errorRowJSON = JSON.stringify(body.messages[errorRow]);
+  const rowCount = body.messages.length;
+  const opts = resolveSummarizeOptions(SMALL_WINDOW);
+  const span = selectSpan(body, "anthropic", opts, measureRequest(body, "anthropic"));
+  assert.ok(span && span.end <= errorRow, "the span stops before the error row");
+  const res = await runSummarization(body, { protocol: "anthropic", options: { summarize: SMALL_WINDOW }, summarize: stubFn });
+  assert.equal(res.applied, true, "the rows before the error are still summarized");
+  assert.equal(res.spanRows, span.end - span.start);
+  assert.equal(res.spanStart, span.start);
+  // The error row is still there, byte-identical, right after the checkpoint the span produced.
+  assert.equal(JSON.stringify(body.messages[res.spanStart + 1]), errorRowJSON);
+  // Nothing else moved: the splice replaced the span rows with the one checkpoint, so the rows
+  // from the error row to the end are exactly the ones the request arrived with.
+  const tail = body.messages.slice(res.spanStart + 1);
+  assert.equal(tail.length, rowCount - errorRow);
+  assert.equal(body.messages.length, rowCount - res.spanRows + 1);
+});
+
+test("S3: the span ends at an error result on every protocol that marks one", () => {
+  const opts = resolveSummarizeOptions(SMALL_WINDOW);
+  // chat: a role:"tool" row with is_error. Without the marker the span covers rows 1..8, which
+  // holds the tool row at 8; with it the span must stop at 8.
+  const chat = (error) => ({ model: "m", messages: [
+    { role: "system", content: "You are a coding assistant." },
+    { role: "user", content: "user 0 " + "u".repeat(400) },
+    { role: "assistant", content: "assistant 0 " + "a".repeat(4000) },
+    { role: "user", content: "user 1 " + "u".repeat(400) },
+    { role: "assistant", content: "assistant 1 " + "a".repeat(4000) },
+    { role: "user", content: "user 2 " + "u".repeat(400) },
+    { role: "assistant", content: "assistant 2 " + "a".repeat(4000) },
+    { role: "assistant", content: null, tool_calls: [{ id: "t", function: { name: "Bash", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "t", ...(error ? { is_error: true } : {}), content: "tool output " + "t".repeat(500) },
+    { role: "user", content: "user 3 " + "u".repeat(400) },
+    { role: "assistant", content: "assistant 3 " + "a".repeat(4000) },
+    { role: "user", content: "current question" },
+  ] });
+  const chatClean = selectSpan(chat(false), "chat", opts, measureRequest(chat(false), "chat"));
+  assert.ok(chatClean && chatClean.end >= 9, "control: without the marker the span reaches the tool row");
+  const chatSpan = selectSpan(chat(true), "chat", opts, measureRequest(chat(true), "chat"));
+  assert.ok(chatSpan && chatSpan.end <= 8, "span stops before the error result, got " + JSON.stringify(chatSpan));
+
+  // responses: a function_call_output with is_error / a non-completed status. The marker sits in
+  // the first turn's output row (index 3); the clean control spans rows 0..8.
+  const responses = (status) => {
+    const input = [];
+    for (let i = 0; i < 3; i++) {
+      input.push({ type: "message", role: "user", content: [{ type: "input_text", text: "u" + i + " " + "u".repeat(400) }] });
+      input.push({ type: "message", role: "assistant", content: [{ type: "output_text", text: "a" + i + " " + "a".repeat(4000) }] });
+      input.push({ type: "function_call", call_id: "c" + i, name: "Bash", arguments: "{}" });
+      input.push({ type: "function_call_output", call_id: "c" + i,
+        ...(i === 0 && status ? { status } : {}), output: "out" + i + " " + "b".repeat(400) });
+    }
+    input.push({ type: "message", role: "user", content: [{ type: "input_text", text: "current" }] });
+    return { input };
+  };
+  const respClean = selectSpan(responses(null), "responses", opts, measureRequest(responses(null), "responses"));
+  assert.ok(respClean && respClean.end >= 4, "control: without the marker the span reaches the output row");
+  const respSpan = selectSpan(responses("incomplete"), "responses", opts, measureRequest(responses("incomplete"), "responses"));
+  assert.ok(respSpan && respSpan.end <= 3, "span stops before the failed output, got " + JSON.stringify(respSpan));
+
+  // gemini: a functionResponse envelope carrying `error`. The clean control spans rows 0..7.
+  const gemini = (error) => {
+    const contents = [];
+    for (let i = 0; i < 3; i++) {
+      contents.push({ role: "user", parts: [{ text: "u" + i + " " + "u".repeat(400) }] });
+      contents.push({ role: "model", parts: [{ functionCall: { name: "Bash", args: {} } }] });
+      contents.push({ role: "user", parts: [{ functionResponse: { name: "Bash",
+        response: i === 0 && error ? { error: "boom" } : { output: "out" + i + " " + "b".repeat(400) } } }] });
+    }
+    contents.push({ role: "user", parts: [{ text: "current" }] });
+    return { contents };
+  };
+  const gemClean = selectSpan(gemini(false), "gemini", opts, measureRequest(gemini(false), "gemini"));
+  assert.ok(gemClean && gemClean.end >= 3, "control: without the error the span reaches the response row");
+  const gemSpan = selectSpan(gemini(true), "gemini", opts, measureRequest(gemini(true), "gemini"));
+  assert.ok(!gemSpan || gemSpan.end <= 2, "span stops before the error response, got " + JSON.stringify(gemSpan));
+});
+
+// --- S3: a checkpoint that grows the wire is refused -------------------------------
+
+// The acceptance rule was "summary chars < span chars", but what ships is the checkpoint ROW:
+// a fixed header plus the summary, escaped again as JSON. Near minSpanChars the header alone can
+// outweigh the summary, so a summary that passes the char rule can still make the request longer.
+// The wire comparison catches that; this fixture is the near-boundary case it was written for.
+function nearBoundaryChatBody() {
+  return { model: "m", messages: [
+    { role: "system", content: "You are a coding assistant." },
+    { role: "user", content: "u".repeat(200) },
+    { role: "assistant", content: "a".repeat(2000) },
+    { role: "user", content: "v".repeat(200) },
+    { role: "assistant", content: "b".repeat(2000) },
+    { role: "user", content: "current question" },
+  ] };
+}
+const TINY_WINDOW = {
+  enabled: true, windowChars: 1024, contextRatio: 0.8, proseRatio: 0.5,
+  minSpanChars: 100, retainTurns: 1, timeoutMs: 5000,
+};
+
+test("S3: the wire check fixture is the real boundary, not an idealised one", () => {
+  // Guard the fixture itself: the span is a real 2,200-char span, the summary length below clears
+  // the char rule (it is shorter than the span) and still exceeds the wire rule. If either side of
+  // that boundary moves, this assertion fails instead of the regression test passing by accident.
+  const body = nearBoundaryChatBody();
+  const span = selectSpan(body, "chat", resolveSummarizeOptions(TINY_WINDOW), measureRequest(body, "chat"));
+  assert.equal(span.spanChars, 2200);
+  const len = 2100;
+  assert.ok(len < span.spanChars, "passes validateSummary's char rule");
+  const checkpoint = buildCheckpointRow("chat", "s".repeat(len),
+    { spanStart: span.start, spanEnd: span.end, spanChars: span.spanChars, recallOn: true });
+  const removedBytes = Buffer.byteLength(JSON.stringify(body.messages.slice(span.start, span.end)));
+  const checkpointBytes = Buffer.byteLength(JSON.stringify([checkpoint]));
+  assert.ok(checkpointBytes > removedBytes,
+    "the checkpoint row is longer on the wire: " + checkpointBytes + " > " + removedBytes);
+});
+
+test("S3: a summary that passes the char rule but grows the wire is never applied", async () => {
+  const body = nearBoundaryChatBody();
+  const before = JSON.stringify(body);
+  const ctx = { protocol: "chat", options: { summarize: TINY_WINDOW, recall: false },
+    summarize: async () => "s".repeat(2100) };
+  const res = await runSummarization(body, ctx);
+  assert.equal(res.applied, false, "a growing checkpoint is refused");
+  assert.equal(res.reason, "not-shorter");
+  assert.equal(res.detail, "wire");
+  assert.equal(JSON.stringify(body), before, "the body stays byte-identical");
+});
+
+test("S3: a checkpoint that is strictly shorter on the wire is applied", async () => {
+  const body = nearBoundaryChatBody();
+  const before = JSON.parse(JSON.stringify(body));
+  const ctx = { protocol: "chat", options: { summarize: TINY_WINDOW, recall: false },
+    summarize: async () => "s".repeat(2000) };
+  const res = await runSummarization(body, ctx);
+  assert.equal(res.applied, true);
+  assert.ok(Buffer.byteLength(JSON.stringify(body)) < Buffer.byteLength(JSON.stringify(before)),
+    "the rewritten request is smaller on the wire");
+});
+
 // --- HTTP adapter (stubbed fetch, no network) -----------------------------------
 
 test("httpChatSummarizer posts the live messages and returns the completion text", async () => {

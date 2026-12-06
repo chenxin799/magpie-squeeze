@@ -28,6 +28,7 @@ import { SqueezeRecall } from "../index.mjs";
 
 const clone = (v) => JSON.parse(JSON.stringify(v));
 const BIG = (ch, n) => ch.repeat(n);
+const CLI = path.resolve(import.meta.dirname, "..", "squeeze.recall.cli.js");
 
 // --- labels & hashing ---------------------------------------------------------
 
@@ -133,6 +134,94 @@ test("store: missing label fails cleanly", (t) => {
   assert.deepEqual(listRecords(dir), []);
   assert.deepEqual(searchRecords(dir, "nothing"), []);
   assert.deepEqual(storeStats(dir), { records: 0, bytes: 0, oldestAt: null, newestAt: null });
+});
+
+// The model chooses the label string it sends to recall_history, and the CLI takes it from the
+// operator's argv. Before the fix labelHash returned everything after the last "#" unchecked, so
+// a label could name a path outside this log — another user's prune-log directory, or a file
+// beside it — and readRecord read whatever was there. Every entry point now resolves the hash by
+// shape (one 16-hex hash) and requires the record's meta.hash to equal it.
+test("store: S1 — a traversing label reads nothing and a legal label still reads back", (t) => {
+  const dir = tmpStore(t);
+  const base = path.dirname(dir);
+  const victim = "another user's terminal output";
+  const seedAt = (target, text) => {
+    fs.mkdirSync(target, { recursive: true });
+    fs.writeFileSync(path.join(target, "0123456789abcdef.txt"), text);
+    fs.writeFileSync(path.join(target, "0123456789abcdef.json"),
+      JSON.stringify({ v: 1, hash: "0123456789abcdef", label: "text#0123456789abcdef" }));
+  };
+  seedAt(path.join(base, "otheruser"), victim);   // ../otheruser/<hash>
+  seedAt(base, victim);                           // ../<hash>: outside prune-log/
+  // The real record this log does hold, so "legal still works" is not a fixture that only loads.
+  const text = "the original this log holds\n" + BIG("o", 300);
+  const label = labelFor({ text, tool: "Read", path: "/src/app.js" });
+  appendEntries(dir, [{ label, text, tool: "Read", path: "/src/app.js" }], {});
+  assert.deepEqual(fs.readdirSync(path.join(dir)).sort(),
+    [labelHash(label) + ".json", labelHash(label) + ".txt"],
+    "the log itself holds exactly the one seeded record");
+  // Each traversal payload the security review reproduced, and the exact form it used.
+  for (const payload of [
+    "document:x#../otheruser/0123456789abcdef",
+    "document:x#../0123456789abcdef",
+    "document:x#../../otheruser/0123456789abcdef",
+    "document:x#0123456789abcdef/..",
+    "document:x#0123456789abcdef#../otheruser/0123456789abcdef",
+  ]) {
+    assert.equal(readRecord(dir, payload), null, "traversal label must not resolve: " + payload);
+  }
+  // Neither does a suffix that is not exactly one 16-hex hash.
+  for (const payload of [
+    "tool:Bash#0123456789abcde",
+    "tool:Bash#0123456789abcdef0",
+    "tool:Bash#0123456789ABCDEF",
+    "tool:Bash#",
+    "../otheruser/0123456789abcdef",
+  ]) {
+    assert.equal(readRecord(dir, payload), null, "malformed hash must not resolve: " + payload);
+  }
+  // The legal label, a bare hash, and a hash whose meta disagrees all behave.
+  assert.equal(readRecord(dir, label).text, text);
+  assert.equal(readRecord(dir, labelHash(label)).text, text);
+  const wrong = labelHash(label);
+  const other = wrong === "0000000000000000" ? "1111111111111111" : "0000000000000000";
+  const metaPath = path.join(dir, wrong + ".json");
+  const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+  meta.hash = other;
+  fs.writeFileSync(metaPath, JSON.stringify(meta));
+  assert.equal(readRecord(dir, label), null, "a meta naming another hash is not this record");
+});
+
+test("tools: S1 — recall_history refuses the traversal payload the CLI does", async (t) => {
+  const dir = tmpStore(t);
+  withHome(t, dir);
+  const base = path.dirname(dir);
+  fs.mkdirSync(path.join(base, "otheruser"), { recursive: true });
+  fs.writeFileSync(path.join(base, "otheruser", "0123456789abcdef.txt"), "another user's output");
+  fs.writeFileSync(path.join(base, "otheruser", "0123456789abcdef.json"),
+    JSON.stringify({ v: 1, hash: "0123456789abcdef", label: "text#0123456789abcdef" }));
+  const text = "seeded original\n" + BIG("s", 300);
+  const label = labelFor({ text, tool: "Read", path: "/seed.js" });
+  appendEntries(dir, [{ label, text, tool: "Read", path: "/seed.js" }], {});
+  const plugin = await SqueezeRecall(null, {});
+  const payloads = ["document:x#../otheruser/0123456789abcdef", "document:x#../0123456789abcdef"];
+  const recalled = await plugin.tool.recall_history.execute({ labels: [...payloads, label] });
+  assert.equal(recalled.found.length, 1);
+  assert.equal(recalled.found[0].text, text);
+  assert.deepEqual(recalled.missing, payloads, "the traversal labels come back missing, not read");
+  assert.ok(!JSON.stringify(recalled).includes("another user"));
+  // The operator CLI is the third entry point; the same payload must exit 4.
+  const env = { ...process.env, MAGPIE_SQUEEZE_RECALL_HOME: dir };
+  for (const payload of payloads) {
+    const res = spawnSync(process.execPath, [CLI, "get", payload], { env, encoding: "utf8" });
+    assert.equal(res.status, 4, "CLI get refused: " + payload);
+    assert.equal(res.stdout, "");
+    assert.match(res.stderr, /not found/);
+    assert.ok(!res.stderr.includes("another user"));
+  }
+  const ok = spawnSync(process.execPath, [CLI, "get", label], { env, encoding: "utf8" });
+  assert.equal(ok.status, 0);
+  assert.equal(ok.stdout.trimEnd(), text);
 });
 
 test("store: bounds are enforced (maxRecords, maxStoreBytes, retention)", (t) => {
@@ -342,6 +431,59 @@ test("e2e: historyTrim cut carries a recall token that recovers the original", a
   assert.equal(readRecord(dir, labels[0]).text, original);
 });
 
+// The hook's per-request budget and the middleware's tokens have to agree, or a stub claims an
+// original the log does not hold. The defect: the hook charged every candidate against a 1 MiB
+// budget, including the ones already on disk, so once the oldest 1 MiB had been logged its
+// successors were re-pushed outside the budget on every later turn and never recorded at all —
+// while the middleware kept writing their [recall: ...] token. The test builds exactly that
+// shape: three results, the first two alone over 1 MiB, the third small and behind them, and
+// asserts that every token in the rewritten request resolves, on this turn and the next.
+test("e2e: S2 — every [recall: ...] token in the rewrite names a record the disk holds", async (t) => {
+  const dir = tmpStore(t);
+  withHome(t, dir);
+  const texts = [
+    "document one\n" + BIG("a", 600000),
+    "document two\n" + BIG("b", 600000),
+    "document three\n" + BIG("c", 400000),
+  ];
+  const paths = ["/f0.js", "/f1.js", "/f2.js"];
+  const body = { messages: [{ role: "user", content: "go" }] };
+  for (let i = 0; i < texts.length; i++) {
+    body.messages.push({ role: "assistant",
+      content: [{ type: "tool_use", id: "c" + i, name: "Read", input: { file_path: paths[i] } }] });
+    body.messages.push({ role: "user",
+      content: [{ type: "tool_result", tool_use_id: "c" + i, content: texts[i] }] });
+  }
+  body.messages.push({ role: "assistant", content: "done" }, { role: "user", content: "current" });
+  const options = { historyPrune: { triggerBytes: 1024, targetBytes: 0, minFieldBytes: 256 },
+    historyTrim: false, toolDedupe: false };
+  // Turn one: the hook sees the pristine body, the middleware rewrites its copy.
+  const logged = await hookOnRequest(clone(body), { protocol: "anthropic", options: { recall: true } });
+  assert.equal(logged, undefined, "no images: the hook reports nothing to hand back");
+  const stored = new Set(storeStats(dir).records ? listRecords(dir, { limit: 512 }).map((m) => m.label) : []);
+  assert.equal(stored.size, texts.length, "all three candidates are on disk, not just the first 1 MiB");
+  const live = clone(body);
+  middlewareOnRequest(live, { protocol: "anthropic", options });
+  const labels = tokenLabelsIn(live);
+  assert.ok(labels.length >= 2, "the middleware marked the pruned results it did prune");
+  // The invariant under test, checked against the disk rather than against a notion of order.
+  for (const label of labels) {
+    const rec = readRecord(dir, label);
+    assert.ok(rec, "token without a record: " + label);
+    assert.ok(texts.includes(rec.text), "the record is the original it replaces");
+  }
+  // Turn two: the same history again. Nobody is logged twice (the store is append-only) and the
+  // tokens still resolve — the old budget starved candidates 3 on every turn, not only the first.
+  const before = storeStats(dir).records;
+  await hookOnRequest(clone(body), { protocol: "anthropic", options: { recall: true } });
+  assert.equal(storeStats(dir).records, before, "re-logging the same originals appends nothing");
+  const live2 = clone(body);
+  middlewareOnRequest(live2, { protocol: "anthropic", options });
+  for (const label of tokenLabelsIn(live2)) {
+    assert.ok(readRecord(dir, label), "turn two token without a record: " + label);
+  }
+});
+
 test("e2e: snapshotFold marker carries a recall token that recovers the older snapshot", async (t) => {
   const older = "old file\n" + BIG("o", 3000);
   const newer = "new file\n" + BIG("n", 3000);
@@ -432,8 +574,6 @@ test("e2e: a second middleware pass over pruned output is byte-identical", async
 });
 
 // --- CLI -----------------------------------------------------------------------
-
-const CLI = path.resolve(import.meta.dirname, "..", "squeeze.recall.cli.js");
 
 test("cli: list / get / search / stats, missing label exits 4", (t) => {
   const dir = tmpStore(t);

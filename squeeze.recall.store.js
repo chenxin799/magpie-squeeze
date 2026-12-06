@@ -17,7 +17,7 @@ import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
 
-import { RECALL_DEFAULTS, resolveRecallOptions, labelHash, hashText } from "./squeeze.recall.js";
+import { RECALL_DEFAULTS, resolveRecallOptions, recallHashOf, hashText } from "./squeeze.recall.js";
 
 export { RECALL_DEFAULTS };
 
@@ -150,7 +150,7 @@ export function appendEntries(root, entries, options, session) {
   ensureDir(root);
   for (const e of entries) {
     if (!e || typeof e.text !== "string" || !e.text || typeof e.label !== "string") { result.skipped++; continue; }
-    const hash = labelHash(e.label) || hashText(e.text);
+    const hash = recallHashOf(e.label) || hashText(e.text);
     const { meta, text } = recordPaths(root, hash);
     if (fs.existsSync(meta) && fs.existsSync(text)) { result.skipped++; continue; }
     const bytes = Buffer.byteLength(e.text, "utf8");
@@ -187,14 +187,17 @@ export function appendEntries(root, entries, options, session) {
 }
 
 // Fetch one original verbatim by label (or bare 16-hex hash). Returns {meta, text} or null.
+// The label is caller-supplied (the model's tool call, the operator's CLI), and its hash names
+// the two files read here, so it is validated by shape first (recallHashOf: a bare 16-hex hash
+// or a well-formed label, nothing else) and the record's own meta.hash must equal that hash —
+// a lookup can never resolve to a file outside this log, nor to a record whose meta names a
+// different hash than the one the label asked for.
 export function readRecord(root, label) {
-  const hash = typeof label === "string"
-    ? (labelHash(label) || (/^[0-9a-f]{16}$/.test(label) ? label : null))
-    : null;
+  const hash = recallHashOf(label);
   if (!hash) return null;
   const { meta, text } = recordPaths(root, hash);
   const m = metaOf(meta);
-  if (!m) return null;
+  if (!m || m.hash !== hash) return null;
   try { return { meta: m, text: fs.readFileSync(text, "utf8") }; } catch { return null; }
 }
 

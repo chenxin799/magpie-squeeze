@@ -206,6 +206,59 @@ function rowHasSigned(row, proto) {
   return false;
 }
 
+// Whether a row carries an error result. The recall enumerator never logs these
+// (squeeze.text.js visitText skips them), so the span must never delete one: a span that
+// swallowed an error would destroy text the log holds no original of, and the checkpoint would
+// still claim the originals are recoverable. Anthropic marks it `is_error`, the chat prototype
+// marks it on the tool row / the Gemini response envelope, and the Responses protocol uses
+// `is_error` or a non-"completed" status — the same shapes collectRecallEntries and
+// squeeze.snapshots.js treat as failures.
+function rowHasErrorResult(row, proto) {
+  if (!row || typeof row !== "object") return false;
+  if (proto === "anthropic") {
+    if (!Array.isArray(row.content)) return false;
+    for (const b of row.content) {
+      if (b && typeof b === "object" && b.type === "tool_result"
+        && b.is_error !== undefined && b.is_error !== false) return true;
+    }
+    return false;
+  }
+  if (proto === "chat") return row.role === "tool" && row.is_error === true;
+  if (proto === "responses") {
+    if (row.type !== "function_call_output" && row.type !== "custom_tool_call_output") return false;
+    return row.is_error === true || (row.status !== undefined && row.status !== "completed");
+  }
+  if (proto === "gemini" && Array.isArray(row.parts)) {
+    for (const p of row.parts) {
+      if (!p || typeof p !== "object") continue;
+      const fn = p.functionResponse != null ? p.functionResponse : p.function_response;
+      if (fn && fn.response && typeof fn.response === "object" && fn.response.error != null) return true;
+    }
+  }
+  return false;
+}
+
+// JSON wire bytes of one value: what it costs to serialize inside the request (quotes included),
+// so two forms of the same row can be compared on the bytes that actually go out instead of on
+// character counts that ignore escaping. Surrogates are encoded as UTF-8 does (a valid pair as 4
+// bytes, an unpaired half as 3), and no Buffer is used — this module stays pure JS.
+function jsonWireBytes(value) {
+  const json = JSON.stringify(value);
+  if (typeof json !== "string") return Infinity;
+  let n = 0;
+  for (let i = 0; i < json.length; i++) {
+    const c = json.charCodeAt(i);
+    if (c < 0x80) n += 1;
+    else if (c < 0x800) n += 2;
+    else if (c >= 0xd800 && c <= 0xdbff) {
+      const d = i + 1 < json.length ? json.charCodeAt(i + 1) : 0;
+      if (d >= 0xdc00 && d <= 0xdfff) { n += 4; i++; }
+      else n += 3;
+    } else n += 3;
+  }
+  return n;
+}
+
 // Measure the live request: context chars (all message text except system/developer rows,
 // which are fixed overhead and never compactable), split into prose (user/assistant text) and
 // tool-result text. visitText already skips signed blocks and anthropic error results, so
@@ -261,8 +314,9 @@ export function evaluateGates(body, proto, opts) {
 // boundary that begins the retainTurns-th-from-last turn (retainTurns=1 keeps the last
 // complete turn + the current turn). The span starts AFTER any leading system/developer rows and
 // stops before the first existing summary checkpoint (never summarize a summary), before
-// the first signed row (never replace protected content), and before any system/developer row
-// anywhere in the candidate span — for the chat protocol the system prompt is
+// the first signed row (never replace protected content), before the first error result (its
+// text is never in the recall log), and before any system/developer row anywhere in the
+// candidate span — for the chat protocol the system prompt is
 // messages[0], so a span starting at row 0 would delete it; anthropic / responses /
 // gemini keep system in a separate field, but a role:"system" or role:"developer" row is
 // protected on every protocol. Returns null when there is nothing safe and large enough to
@@ -282,6 +336,12 @@ export function selectSpan(body, proto, opts, measure) {
   }
   for (let i = start; i < end; i++) {
     if (isProtectedRow(rows[i], proto)) { end = i; break; }
+  }
+  // An error result ends the span where it begins, exactly like a signed row: its text is never
+  // in the recall log, so deleting it would be a loss the checkpoint's "originals kept" header
+  // denies. The rows before it are still summarized; the error and everything after stay verbatim.
+  for (let i = start; i < end; i++) {
+    if (rowHasErrorResult(rows[i], proto)) { end = i; break; }
   }
   if (end <= start) return null;
   let spanChars = 0;
@@ -500,6 +560,21 @@ export async function runSummarization(body, ctx) {
     const recallOn = resolveRecallOptions(ctx.options && ctx.options.recall).enabled;
     const checkpoint = buildCheckpointRow(ctx.protocol, summaryText,
       { spanStart: span.start, spanEnd: span.end, spanChars: span.spanChars, recallOn });
+    // The char comparison above is not the decision that matters: what goes out is the checkpoint
+    // ROW (a marker header plus the summary, escaped again inside the JSON), and what it replaces
+    // is the span's rows as they are serialized now. Near `minSpanChars` the header alone can
+    // outweigh the summary, so the request would grow — the one promise this stage makes is that
+    // it caps growth, so a checkpoint that is not strictly smaller on the wire is refused and the
+    // body is left byte-identical. Only the splice point is measured: the rows before and after
+    // the span are untouched and cancel out of the comparison.
+    const spanRows = rowsOf(body, ctx.protocol);
+    const removed = spanRows && spanRows.slice(span.start, span.end);
+    if (!Array.isArray(removed)) return fail("not-shorter", { gates, span, detail: "span-missing" });
+    const removedBytes = jsonWireBytes(removed);
+    const checkpointBytes = jsonWireBytes([checkpoint]);
+    if (!(checkpointBytes < removedBytes)) {
+      return fail("not-shorter", { gates, span, detail: "wire" });
+    }
     if (!applySummary(body, ctx.protocol, span, checkpoint)) {
       return fail("apply-failed", { gates, span });
     }

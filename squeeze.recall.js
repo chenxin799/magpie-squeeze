@@ -17,6 +17,9 @@ import { utf8Bytes, visitText } from "./squeeze.text.js";
 
 export const RECALL_TOKEN_RE = / \[recall: ([^\]\s]+)\]/;
 export const RECALL_LABEL_RE = /^[A-Za-z0-9._\-/:]+#[0-9a-f]{16}$/;
+// The only shape a record lookup may key on: one 16-hex hash. It becomes a file name
+// under the log root, so a label suffix is never trusted as a path component.
+export const RECALL_HASH_RE = /^[0-9a-f]{16}$/;
 
 // Default bounds for the sidecar log. The store enforces these on every append (whole-record
 // eviction, oldest first), so the log cannot grow without limit.
@@ -102,6 +105,20 @@ export function labelFor(hint) {
 export function labelHash(label) {
   const i = typeof label === "string" ? label.lastIndexOf("#") : -1;
   return i >= 0 ? label.slice(i + 1) : null;
+}
+
+// Resolve the record hash a caller asked for: a bare 16-hex hash, or a full label whose
+// suffix is exactly one. A model- or CLI-supplied label reaches the disk store, and the hash
+// becomes `<hash>.json` / `<hash>.txt` under the log root, so anything else (a traversal
+// such as `document:x#../otheruser/0123456789abcdef`, a longer suffix, a separator) is not a
+// lookup at all. Every entry point (store readRecord, the MCP tools, the CLI) goes through
+// this one function, so they cannot disagree.
+export function recallHashOf(label) {
+  if (typeof label !== "string") return null;
+  if (RECALL_HASH_RE.test(label)) return label;
+  if (!RECALL_LABEL_RE.test(label)) return null;
+  const hash = labelHash(label);
+  return hash && RECALL_HASH_RE.test(hash) ? hash : null;
 }
 
 // The token appended to a stub marker, AFTER the marker's closing bracket (the snapshotFold

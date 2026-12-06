@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { planImages } from "./squeeze.images.js";
 import { cloneBody, restoreBody } from "./squeeze.text.js";
 import { collectRecallEntries, resolveRecallOptions } from "./squeeze.recall.js";
-import { appendEntries, storeRoot } from "./squeeze.recall.store.js";
+import { appendEntries, listRecords, storeRoot } from "./squeeze.recall.store.js";
 import { runSummarization } from "./squeeze.summary.js";
 import { applyPreset } from "./squeeze.presets.js";
 
@@ -45,10 +45,16 @@ function bytesOf(b64) {
 
 // Reversible pruning (see squeeze.recall.js / squeeze.recall.store.js): log the originals the
 // middleware may destroy, while the body is still pristine — the hook runs before the
-// middleware. Best-effort and deadline-guarded: at most 1 MiB of new log text per request, and
-// it never throws into the request path. Entries already in the log (same content hash) are
-// skipped by the store, so re-logging the same field on later turns is a no-op.
-const RECALL_MAX_NEW_CHARS = 1024 * 1024;
+// middleware. Best-effort and deadline-guarded; it never throws into the request path.
+//
+// Every candidate the enumerator can see gets appended, and one it cannot see never carries a
+// token either (the middleware builds its label map from the same enumeration), so "logged" and
+// "[recall: ...]" are the same set. The old 1 MiB cap broke exactly that: it charged every
+// candidate, including the ones already on disk, so once the oldest 1 MiB was logged its
+// successors fell outside the budget on every later turn and were never recorded — while the
+// middleware still wrote their token. The per-request bound is now the enumerator's own budget
+// (maxScanChars, 8 MiB) plus the deadline check below: already-logged labels are skipped and
+// cost nothing, so the tail of a long history is logged on the turn that first sees it.
 function logRecallCandidates(body, ctx, o, start) {
   const opts = resolveRecallOptions(o.recall);
   if (!opts.enabled) return;
@@ -56,18 +62,16 @@ function logRecallCandidates(body, ctx, o, start) {
   let entries;
   try { entries = collectRecallEntries(body, ctx.protocol, o); } catch { return; }
   if (!entries.length) return;
-  let chars = 0;
-  const fresh = [];
-  for (const e of entries) {
-    if (chars + e.text.length > RECALL_MAX_NEW_CHARS) break;
-    chars += e.text.length;
-    fresh.push(e);
-  }
+  const root = storeRoot();
+  let logged;
+  try { logged = new Set(listRecords(root, { limit: Number.MAX_SAFE_INTEGER }).map((m) => m.label)); }
+  catch { logged = new Set(); }
+  const fresh = entries.filter((e) => !logged.has(e.label));
   if (!fresh.length) return;
   let session = null;
   try { session = ctx.session == null ? null : String(ctx.session).slice(0, 128); } catch { session = null; }
   try {
-    appendEntries(storeRoot(), fresh, opts, session);
+    appendEntries(root, fresh, opts, session);
   } catch { /* log failure must never fail the request */ }
   if (o.debug) console.log(`squeeze(hooks): recall logged ${fresh.length} candidates`);
 }
