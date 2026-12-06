@@ -96,7 +96,18 @@ export class ChunkSearch {
   // (and later pass the exact multiHunk line diff) to win an attempted-diff slot. Marker-bearing
   // fields are only marker-scanned when they actually become candidates (never a wasted full pass).
   // All existing per-request caps still apply; a spent cap stops F and keeps 0.3.1.
-  probeCandidates(text, tried) {
+  // Entity-label staleness (squeeze.stale.js): when the 6-line probe finds
+  // nothing AND the caller passed an entity key, a second pass tries a 3-line
+  // probe against same-entity sources only. A re-read of an edited file may
+  // share no 6 consecutive lines with its earlier copy, but it still shares
+  // 3-line runs — and the entity match already identifies which history field
+  // the content came from, so the shorter probe is evidence, not a guess. The
+  // multiHunk diff still verifies the candidate afterwards, so a 3-line hit
+  // that does not diff costs an attempt, never a wrong rewrite. The fallback
+  // never runs when the 6-line pass found anything (existing behaviour is
+  // preserved exactly), and it pre-checks the remaining budgets instead of
+  // spending them: a source it cannot afford is skipped, never a stop.
+  probeCandidates(text, tried, entityKey) {
     // Target line starts (bounded by FIELD); charge one target scan for marker+line work.
     if (!this.take("scan", text.length)) return null;
     const starts = [0];
@@ -130,13 +141,39 @@ export class ChunkSearch {
         if (entry.text.indexOf(probe) >= 0) candidates.set(entry, (candidates.get(entry) || 0) + 1);
       }
     }
+    if (candidates.size === 0 && entityKey && !this.stopped) {
+      // Same-entity 3-line probes. Only sources carrying this entity are
+      // scanned, at most 4 centers, and only while the budgets afford them:
+      // every charge below is pre-checked against the remaining budget, so
+      // this pass can never set `stopped` or disturb the 6-line outcome.
+      const same = this.sources.filter((e) => e.entity === entityKey);
+      const shortNeed = Math.min(3, L);
+      for (let j = 0; j < Math.min(4, centers.length) && same.length; j++) {
+        const st = centers[j];
+        if (this.used.probes + 1 > this.max.probes) break;
+        let end = st + shortNeed < L ? starts[st + shortNeed] : text.length;
+        if (end - starts[st] > PROBE_BYTES) end = Math.min(end, starts[st] + PROBE_BYTES);
+        let probe = text.slice(starts[st], end);
+        if (!probe.endsWith("\n")) { const k = probe.lastIndexOf("\n"); if (k < 0) continue; probe = probe.slice(0, k + 1); }
+        if (probe.length < 24) continue;
+        this.take("probes", 1);
+        for (const entry of same) {
+          if (tried.has(entry) || candidates.has(entry) || entry.text.length > FIELD) continue;
+          if (this.used.lookups + 1 > this.max.lookups) break;
+          if (this.used.index + entry.text.length > this.max.index) continue;
+          this.take("lookups", 1);
+          this.take("index", entry.text.length);
+          if (entry.text.indexOf(probe) >= 0) candidates.set(entry, (candidates.get(entry) || 0) + 1);
+        }
+      }
+    }
     return candidates;
   }
-  choose(text, floor, tried, diff, shorter, precheckedAgainstText = false, proofOut) {
+  choose(text, floor, tried, diff, shorter, precheckedAgainstText = false, proofOut, entityKey) {
     if (this.stopped || text.length < 256 || text.length > FIELD || !this.take("queries", 1)
         || !this.sources.some(e => !tried.has(e))) return null;
     if (this.take("index", text.length)) { if (hasRewriteMarker(text)) return null; } else return null;
-    const cands = this.probeCandidates(text, tried);
+    const cands = this.probeCandidates(text, tried, entityKey);
     if (cands === null || this.stopped || cands.size === 0) return null;
     const tLines = 1 + (text.match(/\n/g) || []).length;
     const ranked = [...cands.entries()].sort((a, b) => b[1] - a[1] || b[0].text.length - a[0].text.length);

@@ -31,6 +31,57 @@ export function utf8Bytes(text, room = Infinity) {
   return n > room ? room : n;
 }
 
+// Deep clone of a protocol JSON tree, for the middleware/hook transaction (P1): the request is
+// snapshotted before the first mutating stage and restored byte-identical if any later stage
+// fails, the deadline fires, or the caller cancels. structuredClone is preferred (it keeps
+// `undefined` fields and circular shapes); the JSON round-trip is the fallback for runtimes
+// without it (moejs has no Buffer and may lack structuredClone). Throws only when neither
+// copy works — callers must treat a failed snapshot as best-effort (no restore available),
+// never as a reason to drop the request.
+export function cloneBody(body) {
+  if (typeof structuredClone === "function") {
+    try { return structuredClone(body); } catch { /* fall through to the JSON copy */ }
+  }
+  return JSON.parse(JSON.stringify(body));
+}
+// Restore a request object in place from a snapshot taken by cloneBody: drop every current
+// own key (a stage may have added or replaced rows) and copy the snapshot's keys back, so the
+// caller's object identity is preserved and the gateway sees exactly what the client sent.
+export function restoreBody(body, snapshot) {
+  if (!snapshot) return;
+  for (const k of Object.keys(body)) delete body[k];
+  Object.assign(body, snapshot);
+}
+
+// Plain-text error signals: a tool result whose whole content IS an error message
+// ("Error: ENOENT…", "fatal: not a git repository") must never count as a successful
+// snapshot or as superseding evidence. Only the FIRST line is inspected (capped at 240
+// chars), so a file that merely mentions "error" in passing is never flagged; flagging
+// such a result only ever costs a missed compression opportunity, never a loss — the
+// safe direction. Unknown / unrecognised text is NOT an error (and is NOT success
+// evidence either); callers must require positive success evidence separately.
+const PROSE_ERROR_FIRST_LINE = [
+  /^error\s*:/i,                                  // "Error: ENOENT: no such file …"
+  /^fatal\s*:/i,                                  // "fatal: not a git repository"
+  /^exception\s*:/i,                              // "Exception: …"
+  /^traceback \(most recent call last\)/i,        // Python traceback
+  /^failed\s*:/i,                                 // "Failed: …"
+  /^failed to /i,                                 // "failed to open …"
+  /^command (?:failed|not found)/i,               // "command failed" / "command not found"
+  /\bno such file or directory\b/i,
+  /\bpermission denied\b/i,
+  /\bcommand not found\b/i,
+  /\bexit (?:code|status)\s*[:=]?\s*[1-9]/i,      // "exit code 1" (not 0)
+  /\bexited with (?:exit )?code\s*[1-9]/i,
+  /\b(?:ENOENT|EACCES|ENOTDIR|EISDIR|EPERM|ENOTFOUND|EADDRINUSE|ECONNREFUSED)\b/,
+];
+export function isProseError(text) {
+  if (typeof text !== "string") return false;
+  const firstLine = text.trimStart().split("\n", 1)[0].slice(0, 240);
+  if (!firstLine) return false;
+  return PROSE_ERROR_FIRST_LINE.some((re) => re.test(firstLine));
+}
+
 // 历史和本轮用同一规则枚举文本，保留签名块、错误与结构化元数据。
 export function visitText(item, proto, steps, emit) {
   // Charge each field as it is enumerated so a caller can bound the whole pass by the shared budget;

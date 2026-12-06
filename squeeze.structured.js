@@ -18,6 +18,7 @@
 import { hasRewriteMarker } from "./squeeze.chunks.js";
 import { hasProtectedFields, isPinnedField } from "./squeeze.prune.js";
 import { signed, visitText } from "./squeeze.text.js";
+import { recallTokenForField } from "./squeeze.recall.js";
 
 // The one marker shape this module writes. Registered in squeeze.chunks.js (MARKERS) and
 // squeeze.prune.js (TOKEN / LOSSY); keep the literal prefix stable for those two checks.
@@ -622,7 +623,7 @@ function cloneRow(value, budget, pairs) {
 
 // Distil every writable tool-text field of one history row, on a structural copy of the row. `pairs`
 // maps each cloned container back to its original for the field-level pin check.
-function distillRow(proto, item, toolName, guard, opts, pairs) {
+function distillRow(proto, item, toolName, guard, opts, pairs, recallMap) {
   let changed = false;
   visitText(item, proto, { left: 256 }, (obj, key, tool) => {
     if (!tool) return;
@@ -632,13 +633,22 @@ function distillRow(proto, item, toolName, guard, opts, pairs) {
     if (typeof text !== "string") return;
     const out = distillToolOutput(text, toolName, opts);
     if (out === null) return;
-    obj[key] = out;
+    // Reversible pruning: the token names the sidecar-log label for the original. The lookup
+    // uses `original` (the pre-clone field) because this row is a clone. If the token would
+    // erase the saving, keep the bare distillation.
+    const token = recallTokenForField(recallMap || (guard && guard.recallMap), original, key, text, { tool: toolName });
+    let next = out;
+    if (token) {
+      const withToken = out + token;
+      next = wireShorter(withToken, text) ? withToken : out;
+    }
+    obj[key] = next;
     changed = true;
   });
   return changed;
 }
 
-export function structuredTrimHistory(body, proto, options, guard) {
+export function structuredTrimHistory(body, proto, options, guard, recallMap) {
   if (!record(options) || options.structuredTrim !== true) return undefined;
   const rows = rowsOf(body, proto);
   if (!rows || rows.length < 2) return undefined;
@@ -666,7 +676,7 @@ export function structuredTrimHistory(body, proto, options, guard) {
     const pairs = new Map();
     const next = cloneRow(item, { left: ROW_SCAN_NODES }, pairs);
     if (next === undefined) continue; // oversized/hostile row: leave it verbatim
-    if (distillRow(proto, next, name, guard, options, pairs)) { out[i] = next; changed = true; }
+    if (distillRow(proto, next, name, guard, options, pairs, recallMap)) { out[i] = next; changed = true; }
   }
   if (!changed) return undefined;
   return withRows(body, proto, out);

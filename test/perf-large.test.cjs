@@ -215,8 +215,10 @@ test("safety unchanged: a dangling reference in a 1MB+ body still passes the who
 test("scan skip never changes a pin: a marker-bearing long blob is still detected and pinned", () => {
   // The scan pre-scan (SCAN_GATE) skips only strings that cannot contain any marker. This guards the
   // exact regression that first broke it: a long ASCII blob carrying a *non-bracketed* reserved
-  // fragment ("lines omitted]" has no "[") must still be detected and pin its field, while a pure
-  // base64 blob (no marker characters, so safely skipped) pins nothing and never throws.
+  // fragment ("lines omitted]" has no "[") must still be detected. Under strict pinMode that pins
+  // its field (the 0.4.3 rule); under the loose default a bare omission note pins nothing, so the
+  // scan running is proven instead by a lossy marker in the same long blob, which pins in both modes.
+  // A pure base64 blob (no marker characters, so safely skipped) pins nothing and never throws.
   const { preparePrune } = require(path.join(ROOT, "squeeze.prune.js"));
   const mk = (content) => ({
     messages: [
@@ -233,11 +235,18 @@ test("scan skip never changes a pin: a marker-bearing long blob is still detecte
   assert.equal(gPlain.pinnedFields.size, 0, "a markerless base64 blob pins nothing");
   assert.equal(gPlain.hasReference, false, "a markerless base64 blob names no reference");
 
-  // Same long blob plus a non-bracketed marker: must still be scanned and pin its carrier field.
+  // Same long blob plus a non-bracketed marker: strict mode must still scan it and pin its carrier
+  // field, while loose mode (default) no longer pins a bare omission note. A lossy marker in the
+  // same blob proves the scan still runs and pins under loose too.
   const markerBlob = b64(16000) + "\nlines omitted]";
   assert.ok(markerBlob.length > 4096 && markerBlob.indexOf("[") === -1, "the blob is long and has no '['");
-  const gMarker = preparePrune(mk(markerBlob), "anthropic", { triggerBytes: 4096 });
-  assert.equal(gMarker.pinnedFields.size, 1, "the marker-bearing long blob is detected and its field pinned");
+  const gStrict = preparePrune(mk(markerBlob), "anthropic", { triggerBytes: 4096, pinMode: "strict" });
+  assert.equal(gStrict.pinnedFields.size, 1, "strict: the marker-bearing long blob is detected and its field pinned");
+  const gLoose = preparePrune(mk(markerBlob), "anthropic", { triggerBytes: 4096 });
+  assert.equal(gLoose.pinnedFields.size, 0, "loose: a bare omission note no longer pins its field");
+  const lossyBlob = b64(16000) + "\n[history pruned: 5 chars]";
+  const gLossy = preparePrune(mk(lossyBlob), "anthropic", { triggerBytes: 4096 });
+  assert.equal(gLossy.pinnedFields.size, 1, "loose: a lossy marker in a long blob is still detected and pinned");
 });
 
 test("the tail watermark's UTF-8 count stops at its threshold on a 1MB+ body", () => {

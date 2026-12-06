@@ -37,7 +37,7 @@ test.before(async () => {
 
 const clone = (v) => JSON.parse(JSON.stringify(v));
 const wire = (v) => Buffer.byteLength(JSON.stringify(v), "utf8");
-const MARK = /^\[history pruned: \d+ chars(?: from tool "[^"]*")?; success: [^\]]+\]$/;
+const MARK = /^\[history pruned: \d+ chars(?: from tool "[^"]*")?; success: [^\]]+\]( \[recall: [^\]]+\])?$/;
 
 // A big, line-rich tool result (~13 KB) so a marker is always much shorter.
 function big(tag) {
@@ -388,8 +388,10 @@ test("a dangling or ambiguous parsed reference aborts the whole request untouche
 });
 
 test("a reserved-keyword fragment pins only its own field; other clean history turns still prune", () => {
-  // 0.4.3: `[9 lines omitted]` is not a verifiable locator. It only pins the current-turn field it
-  // sits in; A and B (clean history turns) still prune, and the dangling test above still fails closed.
+  // `[9 lines omitted]` is not a verifiable locator. Under strict pinMode it pins the
+  // current-turn field it sits in; under the loose default it pins nothing at all. Either way A
+  // and B (clean history turns) still prune, and the dangling test above still fails closed.
+  // The current carrier stays verbatim because the current turn never prunes, not because it pins.
   const unparseable = threeTurns("[9 lines omitted]");
   assert.equal(pruneHistory(unparseable, "anthropic", ON), 2, "A and B still prune");
   assert.match(unparseable.messages[2].content[0].content, MARK, "A pruned");
@@ -397,20 +399,57 @@ test("a reserved-keyword fragment pins only its own field; other clean history t
   assert.equal(unparseable.messages[8].content[0].content, "[9 lines omitted]", "current carrier kept verbatim");
 });
 
-test("a history tool_result with a reserved-keyword fragment is kept while another turn prunes", () => {
-  // 0.4.3: lossy/unparseable fragments name no locator, so they pin only their own field. The clean
-  // sibling history turn (B) still prunes, and A's carrier stays byte-for-byte.
+test("loose pinMode (default): a bare fragment in a history field no longer pins it", () => {
+  // Pin loosening: `lines omitted]`, `[9 lines omitted]` and `已省略` name no locator, so under
+  // the loose default the field prunes like any other prose. `...[truncated]` still pins: it
+  // matches the lossy-marker set. Strict mode keeps the 0.4.3 rule for all four (next test).
+  for (const marker of ["lines omitted]", "[9 lines omitted]", "已省略"]) {
+    const body = threeTurns("clean current");
+    body.messages[2].content[0].content = big("A") + "\n" + marker;
+    assert.equal(pruneHistory(body, "anthropic", ON), 2, `${marker}: A and B both prune now`);
+    assert.match(body.messages[2].content[0].content, MARK, `${marker}: A pruned`);
+    assert.match(body.messages[4].content[0].content, MARK, `${marker}: B pruned`);
+  }
+  const lossy = threeTurns("clean current");
+  lossy.messages[2].content[0].content = big("A") + "\n...[truncated]";
+  assert.equal(pruneHistory(lossy, "anthropic", ON), 1, "truncated: only B prunes");
+  assert.equal(lossy.messages[2].content[0].content, big("A") + "\n...[truncated]", "truncated: A kept verbatim");
+  assert.match(lossy.messages[4].content[0].content, MARK, "truncated: B pruned");
+});
+
+test("strict pinMode keeps the 0.4.3 rule: a bare fragment still pins its field", () => {
+  const STRICT = { ...ON, pinMode: "strict" };
   for (const marker of ["lines omitted]", "[9 lines omitted]", "...[truncated]", "已省略"]) {
     const body = threeTurns("clean current");
     body.messages[2].content[0].content = big("A") + "\n" + marker;
-    assert.equal(pruneHistory(body, "anthropic", ON), 1, `${marker}: only B prunes`);
+    assert.equal(pruneHistory(body, "anthropic", STRICT), 1, `${marker}: only B prunes`);
     assert.equal(body.messages[2].content[0].content, big("A") + "\n" + marker, `${marker}: A kept verbatim`);
     assert.match(body.messages[4].content[0].content, MARK, `${marker}: B pruned`);
   }
 });
 
-test("a sibling tool_result in the same user message still prunes when one carries a fragment", () => {
-  const body = {
+test("loose pinMode: a lossy squeeze marker still pins its field", () => {
+  const body = threeTurns("clean current");
+  body.messages[2].content[0].content = big("A") + "\n[history pruned: 5 chars]";
+  assert.equal(pruneHistory(body, "anthropic", ON), 1, "only B prunes");
+  assert.equal(body.messages[2].content[0].content, big("A") + "\n[history pruned: 5 chars]",
+    "lossy-marker field kept verbatim");
+  assert.match(body.messages[4].content[0].content, MARK, "B pruned");
+});
+
+test("loose pinMode: a locator-shaped but malformed fragment still pins its field", () => {
+  // `[identical to message 3 text 1, 5 chars omitted` never parses as a locator (no closing
+  // bracket), but it carries message/text ordinals, so loose mode fails closed.
+  const body = threeTurns("clean current");
+  body.messages[2].content[0].content = big("A") + "\n[identical to message 3 text 1, 5 chars omitted";
+  assert.equal(pruneHistory(body, "anthropic", ON), 1, "only B prunes");
+  assert.equal(body.messages[2].content[0].content,
+    big("A") + "\n[identical to message 3 text 1, 5 chars omitted", "malformed locator kept verbatim");
+  assert.match(body.messages[4].content[0].content, MARK, "B pruned");
+});
+
+function fragmentSiblings() {
+  return {
     messages: [
       { role: "user", content: "go" },
       { role: "assistant", content: [
@@ -425,7 +464,18 @@ test("a sibling tool_result in the same user message still prunes when one carri
       { role: "user", content: [{ type: "tool_result", tool_use_id: "cur", content: "current" }] },
     ],
   };
-  assert.equal(pruneHistory(body, "anthropic", ON), 1, "only the clean sibling prunes");
+}
+
+test("loose pinMode (default): a fragment-carrying sibling prunes with its clean sibling", () => {
+  const body = fragmentSiblings();
+  assert.equal(pruneHistory(body, "anthropic", ON), 2, "both siblings prune now");
+  assert.match(body.messages[2].content[0].content, MARK, "fragment sibling pruned");
+  assert.match(body.messages[2].content[1].content, MARK, "clean sibling pruned in the same user message");
+});
+
+test("strict pinMode: a fragment-carrying sibling is kept while its clean sibling prunes", () => {
+  const body = fragmentSiblings();
+  assert.equal(pruneHistory(body, "anthropic", { ...ON, pinMode: "strict" }), 1, "only the clean sibling prunes");
   assert.equal(body.messages[2].content[0].content, big("A") + "\n[9 lines omitted]", "fragment sibling kept verbatim");
   assert.match(body.messages[2].content[1].content, MARK, "clean sibling pruned in the same user message");
 });
@@ -526,17 +576,23 @@ function pipelineBody() {
 test("onRequest: historyPrune off (and manifest default) is byte-identical", () => {
   const body = pipelineBody();
   const snap = JSON.stringify(body);
-  for (const options of [{}, { historyPrune: false }, { historyPrune: { triggerBytes: 1e9 } }]) {
+  // Prune-off variants pass through byte-identical; trim is isolated out so this stays a
+  // prune-only statement (trim is default-on and would rewrite the old results).
+  for (const options of [{ historyTrim: false }, { historyPrune: false, historyTrim: false }, { historyPrune: { triggerBytes: 1e9 }, historyTrim: false }]) {
     const work = clone(body);
     onRequest(work, { protocol: "anthropic", options });
     assert.equal(JSON.stringify(work), snap, JSON.stringify(options));
   }
+  // And the true default ({}) now trims: the old results are cut, not passed through.
+  const def = clone(body);
+  onRequest(def, { protocol: "anthropic", options: {} });
+  assert.match(def.messages[2].content[0].content, /\.\.\.\[truncated\]( \[recall: [^\]]+\])?$/, "default trims the old result");
 });
 
 test("onRequest: historyPrune on prunes old results, keeps IDs, and protects the current turn", () => {
   const body = pipelineBody();
   const before = wire(body);
-  const ret = onRequest(body, { protocol: "anthropic", options: { historyPrune: ON, cacheControl: "off" } });
+  const ret = onRequest(body, { protocol: "anthropic", options: { historyTrim: false, historyPrune: ON, cacheControl: "off" } });
   assert.equal(ret, body, "returns the mutated body");
   assert.ok(wire(body) < before, "request shrinks");
   assert.match(body.messages[2].content[0].content, MARK);
@@ -547,11 +603,11 @@ test("onRequest: historyPrune on prunes old results, keeps IDs, and protects the
 
 test("onRequest: a cache breakpoint is not auto-injected after historyPrune rewrites history", () => {
   const rewritten = pipelineBody();
-  onRequest(rewritten, { protocol: "anthropic", options: { historyPrune: ON, cacheControl: "auto" } });
+  onRequest(rewritten, { protocol: "anthropic", options: { historyTrim: false, historyPrune: ON, cacheControl: "auto" } });
   assert.equal(rewritten.tools[0].cache_control, undefined, "no tool breakpoint");
 
   const untouched = pipelineBody();
-  onRequest(untouched, { protocol: "anthropic", options: { historyPrune: { triggerBytes: 1e9 }, cacheControl: "auto" } });
+  onRequest(untouched, { protocol: "anthropic", options: { historyTrim: false, historyPrune: { triggerBytes: 1e9 }, cacheControl: "auto" } });
   assert.deepEqual(untouched.tools[0].cache_control, { type: "ephemeral" },
     "untouched history still gets the opt-in tool breakpoint");
 });
@@ -566,7 +622,7 @@ test("onRequest: coexists with historyTrim (trim runs first, prune sees the trim
     options: { historyTrim: { maxToolLength: 512 }, historyPrune: { ...ON, triggerBytes: 4096 }, cacheControl: "off" },
   });
   assert.notEqual(JSON.stringify(body), snap, "historyTrim changed the body");
-  assert.ok(body.messages[2].content[0].content.endsWith("...[truncated]"), "trim cut the field");
+  assert.match(body.messages[2].content[0].content, /\.\.\.\[truncated\]( \[recall: [^\]]+\])?$/, "trim cut the field");
   assert.ok(!body.messages[2].content[0].content.startsWith("[history pruned:"), "no prune on top");
 });
 

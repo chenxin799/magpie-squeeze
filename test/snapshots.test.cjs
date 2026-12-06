@@ -38,7 +38,7 @@ test.before(async () => {
 
 const clone = (v) => JSON.parse(JSON.stringify(v));
 const wire = (v) => Buffer.byteLength(JSON.stringify(v), "utf8");
-const MARK = /^\[stale snapshot: \d+ chars of "[^"]*" superseded by message \d+ text \d+\]$/;
+const MARK = /^\[stale snapshot: \d+ chars of "[^"]*" superseded by message \d+ text \d+\]( \[recall: [^\]]+\])?$/;
 
 function bigFile(tag) {
   return tag + "\n" + Array.from({ length: 120 }, (_, i) => `${tag} line ${i} = ${"v".repeat(20)}`).join("\n");
@@ -260,6 +260,44 @@ test("a JSON failure envelope is not a successful snapshot", () => {
   assert.equal(foldSnapshots(body, "anthropic", {}), 0);
 });
 
+test("a plain-text error result is not a successful snapshot (prose errors)", () => {
+  // The error text must clear the 512-byte floor to reach the superseder check at all;
+  // a short "Error: ENOENT…" alone never enters `found`, so the fixtures are long errors.
+  const errEnoent = "Error: ENOENT: no such file or directory, open '/src/app.js'\n" + "detail ".repeat(120);
+  assert.ok(errEnoent.length > 512);
+  const enoent = anth([readCall("a"), { ...readCall("b"), output: errEnoent }]);
+  assert.equal(foldSnapshots(enoent, "anthropic", {}), 0, "prose ENOENT is not a superseding snapshot");
+  assert.equal(resultAt("anthropic", enoent, 0), BIG, "the older good copy stays verbatim");
+  assert.equal(resultAt("anthropic", enoent, 1), errEnoent, "the error itself stays verbatim");
+
+  // Same for a git fatal from a repeated read-only command.
+  const fatal = "fatal: not a git repository (or any of the parent directories): .git\n" + "hint ".repeat(150);
+  assert.ok(fatal.length > 512);
+  const git = anth([
+    { id: "a", name: "Bash", input: { command: "git diff" }, output: BIG },
+    { id: "b", name: "Bash", input: { command: "git diff" }, output: fatal },
+  ]);
+  assert.equal(foldSnapshots(git, "anthropic", {}), 0, "prose git fatal is not a superseding snapshot");
+  assert.equal(resultAt("anthropic", git, 0), BIG);
+
+  // A prose error as the older copy is never folded away either.
+  const oldErr = anth([{ ...readCall("a"), output: errEnoent }, readCall("b")]);
+  assert.equal(foldSnapshots(oldErr, "anthropic", {}), 0, "a prose-error older copy is never folded");
+  assert.equal(resultAt("anthropic", oldErr, 0), errEnoent, "the error text stays verbatim");
+
+  // Control: "error" mentioned in passing (not on the first line) does not veto folding.
+  const passing = anth([
+    readCall("a"),
+    { ...readCall("b"), output: "file contents follow\nError: this line is file content, not a tool error\n" + "x".repeat(3000) },
+  ]);
+  assert.equal(foldSnapshots(passing, "anthropic", {}), 1, "mid-text 'error' does not veto");
+
+  // Control: the same shape with a genuine successful newer result still folds.
+  const ok = anth([readCall("a"), readCall("b")]);
+  assert.equal(foldSnapshots(ok, "anthropic", {}), 1, "genuine success still folds");
+  assert.match(resultAt("anthropic", ok, 0), MARK);
+});
+
 test("signed / protected fields and pinned rows are untouched", () => {
   // A signed tool_result block (row 2) is not a usable snapshot; only the newer read remains.
   const body = anth([readCall("a"), readCall("b")]);
@@ -315,6 +353,29 @@ test("the marker is one printable ASCII line naming the surviving result", () =>
   assert.doesNotMatch(marker, /[^\x20-\x7e]/, "printable ASCII only");
   assert.match(marker, /superseded by message 5 text 1/, "names the newest result row (1-based) and its text ordinal");
   assert.equal(marker.includes("\n"), false);
+});
+
+test("no dangling 'text 0' marker when the superseding field has no ordinal", () => {
+  // A message with >256 content blocks makes visitText bail out (its 256-block walk cap),
+  // so ordinalOf() finds no ordinal for the tool result — while collect() still sees it.
+  // Before the fix the fold wrote "superseded by message 5 text 0"; now the group is skipped.
+  const wide = (id, output) => {
+    const blocks = Array.from({ length: 300 }, () => ({ type: "text", text: "filler" }));
+    blocks.push({ type: "tool_result", tool_use_id: id, content: output });
+    return blocks;
+  };
+  const body = { messages: [
+    { role: "user", content: "go" },
+    { role: "assistant", content: [{ type: "tool_use", id: "a", name: "Read", input: { file_path: "/src/app.js" } }] },
+    { role: "user", content: wide("a", BIG) },
+    { role: "assistant", content: [{ type: "tool_use", id: "b", name: "Read", input: { file_path: "/src/app.js" } }] },
+    { role: "user", content: wide("b", BIG) },
+    { role: "assistant", content: [{ type: "text", text: "done" }] },
+  ] };
+  assert.equal(foldSnapshots(body, "anthropic", {}), 0, "no fold when the superseder has no ordinal");
+  assert.equal(body.messages[2].content[300].content, BIG, "older copy stays verbatim");
+  assert.equal(body.messages[4].content[300].content, BIG, "newer copy stays verbatim");
+  assert.doesNotMatch(JSON.stringify(body), /text 0\]/, "no 'text 0' marker anywhere");
 });
 
 test("a second pass changes nothing (markers are recognized as already rewritten)", () => {
@@ -387,7 +448,7 @@ test("middleware leaves fully-off requests byte-identical", () => {
   for (const proto of PROTOCOLS) {
     const body = BUILD[proto]([readCall("a"), readCall("b")], false); // writable last row
     const before = JSON.stringify(body);
-    onRequest(body, { protocol: proto, options: { toolDedupe: false, historyPrune: false, snapshotFold: false } });
+    onRequest(body, { protocol: proto, options: { toolDedupe: false, historyPrune: false, snapshotFold: false, historyTrim: false } });
     assert.equal(JSON.stringify(body), before, `${proto}: fully-off is byte-identical`);
   }
 });

@@ -284,7 +284,7 @@ test("text markers written by the middleware are neutral English too", () => {
     { role: "assistant", content: [{ type: "tool_use", id: "b", name: "t", input: {} }] },
     { role: "user", content: [{ type: "tool_result", tool_use_id: "b", content: big }] },
   ] };
-  onRequest(exact, { protocol: "anthropic", options: { toolDedupe: true } });
+  onRequest(exact, { protocol: "anthropic", options: { historyTrim: false, toolDedupe: true } });
   const dup = exact.messages[4].content[0].content;
   assert.ok(/^[\x20-\x7e]*$/.test(dup), `duplicate marker ASCII: ${dup}`);
   assert.match(dup, /^\[identical to message \d+ text \d+, \d+ chars omitted\]$/);
@@ -296,7 +296,7 @@ test("text markers written by the middleware are neutral English too", () => {
     { role: "assistant", content: [{ type: "tool_use", id: "b", name: "t", input: {} }] },
     { role: "user", content: [{ type: "tool_result", tool_use_id: "b", content: long }] },
   ] };
-  onRequest(cut, { protocol: "anthropic", options: { truncateToolText: true, head: 9000, tail: 3000 } });
+  onRequest(cut, { protocol: "anthropic", options: { historyTrim: false, truncateToolText: true, head: 9000, tail: 3000 } });
   const out = cut.messages[2].content[0].content;
   assert.ok(/^[\x20-\x7e\n]*$/.test(out), "truncation marker ASCII");
   assert.match(out, /\n\.\.\.\[truncated \d+ chars\]\.\.\.\n/);
@@ -311,7 +311,7 @@ test("text markers written by the middleware are neutral English too", () => {
     { role: "assistant", content: [{ type: "tool_use", id: "b", name: "t", input: {} }] },
     { role: "user", content: [{ type: "tool_result", tool_use_id: "b", content: near }] },
   ] };
-  onRequest(deltaBody, { protocol: "anthropic", options: { toolDedupe: true, dedupeMin: 50 } });
+  onRequest(deltaBody, { protocol: "anthropic", options: { historyTrim: false, toolDedupe: true, dedupeMin: 50 } });
   const got = deltaBody.messages[4].content[0].content;
   assert.ok(/^[\x20-\x7e\n]*$/.test(got), "delta marker ASCII");
   assert.match(got, /(?:\[\.\.\. message \d+ text \d+ lines \d+-\d+ unchanged, \d+ lines omitted|\[leading \d+ chars repeated from message \d+ text \d+, omitted|\[trailing \d+ chars repeated from message \d+ text \d+, omitted)/);

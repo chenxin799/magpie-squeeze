@@ -30,9 +30,13 @@
 //   }
 // 额外安全闸：当 options.historyPrune === false 且 options.inputPrune !== true 时整步跳过，
 // 以保证 test/safe-defaults.test.cjs 里 `{toolDedupe:false, historyPrune:false}` 的整包回滚逐字节不变。
-import { signed } from "./squeeze.text.js";
+// Shared plain-text error check (squeeze.text.js): a result whose whole content IS an
+// error message ("Error: ENOENT…", "fatal: not a git repository") must never count as a
+// successful snapshot or as superseding evidence. See isProseError.
+import { signed, isProseError } from "./squeeze.text.js";
 import { hasProtectedFields, isPinnedField } from "./squeeze.prune.js";
 import { hasRewriteMarker } from "./squeeze.chunks.js";
+import { recallTokenForField } from "./squeeze.recall.js";
 
 const record = (x) => x !== null && typeof x === "object" && !Array.isArray(x);
 
@@ -198,6 +202,18 @@ function flatFailure(o) {
   return false;
 }
 
+// 纯文本报错（"Error: ENOENT…"、"fatal: not a git repository"）：JSON 信封查不到它，但它
+// 同样不是成功证据。只看首行，见 squeeze.text.js 的 isProseError。
+function contentIsProseError(content) {
+  if (typeof content === "string") return isProseError(content);
+  if (Array.isArray(content)) {
+    for (const p of content) {
+      if (record(p) && p.type === "text" && typeof p.text === "string" && isProseError(p.text)) return true;
+    }
+  }
+  return false;
+}
+
 function collectCalls(proto, rows) {
   const calls = [];
   if (proto === "anthropic") {
@@ -274,7 +290,7 @@ function collectResults(proto, rows) {
       for (const b of item.content) {
         if (!record(b) || b.type !== "tool_result") continue;
         results.push({ row: i, id: typeof b.tool_use_id === "string" ? b.tool_use_id : null,
-          error: b.is_error === true, item: b });
+          error: b.is_error === true || contentIsProseError(b.content), item: b });
       }
     }
   } else if (proto === "chat") {
@@ -282,7 +298,7 @@ function collectResults(proto, rows) {
       const item = rows[i];
       if (!record(item) || item.role !== "tool") continue;
       let error = false;
-      if (typeof item.content === "string") error = flatFailure(safeParseObject(item.content));
+      error = flatFailure(safeParseObject(item.content)) || contentIsProseError(item.content);
       results.push({ row: i, id: typeof item.tool_call_id === "string" ? item.tool_call_id : null, error, item });
     }
   } else if (proto === "responses") {
@@ -291,7 +307,7 @@ function collectResults(proto, rows) {
       if (!record(item)) continue;
       if (item.type !== "function_call_output" && item.type !== "custom_tool_call_output") continue;
       let error = item.status === "failed" || item.status === "incomplete";
-      if (!error && typeof item.output === "string") error = flatFailure(safeParseObject(item.output));
+      if (!error) error = flatFailure(safeParseObject(item.output)) || contentIsProseError(item.output);
       results.push({ row: i, id: typeof item.call_id === "string" ? item.call_id : null, error, item });
     }
   } else if (proto === "gemini") {
@@ -304,7 +320,8 @@ function collectResults(proto, rows) {
           : record(p.function_response) ? p.function_response : null;
         if (!fr) continue;
         results.push({ row: i, id: typeof fr.id === "string" ? fr.id : null,
-          error: record(fr.response) && fr.response.error != null, item: fr });
+          error: record(fr.response) && (fr.response.error != null
+            || ["output", "result", "content", "stdout"].some((k) => typeof fr.response[k] === "string" && isProseError(fr.response[k]))), item: fr });
       }
     }
   }
@@ -378,34 +395,35 @@ function fieldPinned(guard, obj, key) {
 // ---------------------------------------------------------------------------
 // 字段替换引擎
 // ---------------------------------------------------------------------------
-// 对一次调用把 >=minBytes 的非身份字符串/数组字段替换为 makeMarker(size) 生成的标记。
-// 返回实际替换的字段数（obj 原地修改）。
+// 对一次调用把 >=minBytes 的非身份字符串/数组字段替换为 makeMarker(size, text, obj, key) 生成的
+// 标记。返回实际替换的字段数。先算出全部替换再统一提交：任一字段求值抛错时，同一对象里
+// 先算好的字段也不会留下半剪枝的状态（obj 原地修改改为提交时才发生）。
 function pruneFieldsInObject(obj, makeMarker, minBytes, guard) {
-  let count = 0;
+  const replacements = [];
   for (const key in obj) {
     if (IDENTITY_KEYS.has(key)) continue;
     if (fieldPinned(guard, obj, key)) continue;
     const v = obj[key];
     if (typeof v === "string") {
-      const size = jsonStrBytes(v, Infinity);
       const rawLen = v.length;
       if (rawLen < minBytes) continue;
-      const marker = makeMarker(rawLen);
+      const marker = makeMarker(rawLen, v, obj, key);
       if (!wireShorter(marker, v)) continue;
-      obj[key] = marker;
-      count++;
+      replacements.push([key, marker]);
     } else if (Array.isArray(v)) {
       // 数组型（edits / ReplacementChunks 等）：仅当整体线上显著变小才换成 1 元素摘要数组。
-      const size = jsonStrBytes(JSON.stringify(v), Infinity);
+      let json;
+      try { json = JSON.stringify(v); } catch { continue; }
+      const size = jsonStrBytes(json, Infinity);
       if (size < minBytes) continue;
-      const marker = makeMarker(jsonLen(v));
+      const marker = makeMarker(json.length, json, obj, key);
       const next = [marker];
-      if (!wireShorter(JSON.stringify(next), JSON.stringify(v))) continue;
-      obj[key] = next;
-      count++;
+      if (!wireShorter(JSON.stringify(next), json)) continue;
+      replacements.push([key, next]);
     }
   }
-  return count;
+  for (const [key, value] of replacements) obj[key] = value;
+  return replacements.length;
 }
 
 // 对一次调用执行替换：按 payloadKind 分别处理 object / json 字符串 / freeform 字符串。
@@ -433,7 +451,7 @@ function pruneCall(call, makeMarker, opts, guard) {
   if (payloadKind === "freeform") {
     const orig = payloadObj[payloadKey];
     if (typeof orig !== "string" || orig.length < opts.minBytes) return 0;
-    const marker = makeMarker(orig.length);
+    const marker = makeMarker(orig.length, orig, payloadObj, payloadKey);
     if (!wireShorter(marker, orig)) return 0;
     payloadObj[payloadKey] = marker;
     return 1;
@@ -444,7 +462,7 @@ function pruneCall(call, makeMarker, opts, guard) {
 // ---------------------------------------------------------------------------
 // 入口
 // ---------------------------------------------------------------------------
-export function pruneToolInputs(body, proto, options, guard) {
+export function pruneToolInputs(body, proto, options, guard, recallMap) {
   if (!record(body)) return 0;
   if (guard && guard.protected) return 0;
   const opts = resolveOptions(options);
@@ -476,6 +494,9 @@ export function pruneToolInputs(body, proto, options, guard) {
   };
 
   let pruned = 0;
+  // Recall labels for the markers below. The map is passed explicitly because the guard is null
+  // when historyPrune is off, and inputPrune still runs then (with inputPrune: true).
+  const recallLabels = recallMap || (guard && guard.recallMap);
 
   // 覆盖证据索引（Strategy A 用）：只收「完整 Read/Write、非保护、且有成功配对结果」的调用，
   // 按路径分组。每组按行号升序（calls 本身按行升序产出）。这样每个写调用查「之后最近的同路径
@@ -524,8 +545,17 @@ export function pruneToolInputs(body, proto, options, guard) {
       const supRow = supCall.row;
       // 若覆盖证据所在轮不早于当前轮/最近完整轮，也仍然可用（它只是证据，不改它）。
       const st = shortTarget(P);
-      const makeMarker = (len) => "[input pruned: " + len + " chars of \""
-        + ascii(String(call.name)) + "\" on \"" + st + "\" superseded by message " + (supRow + 1) + "]";
+      // Recall: object-kind args hit the pre-pass map by identity; json/freeform payloads are
+      // re-parsed into fresh objects, so they need the inline tool-only fallback (the hook logs
+      // them under the same tool-faceted label).
+      const inlineFallback = call.payloadKind !== "object";
+      const makeMarker = (len, text, obj, key) => {
+        const marker = "[input pruned: " + len + " chars of \""
+          + ascii(String(call.name)) + "\" on \"" + st + "\" superseded by message " + (supRow + 1) + "]";
+        const token = recallTokenForField(recallLabels, obj, key, text,
+          { tool: call.name, inlineFallback });
+        return token ? marker + token : marker;
+      };
       const n = pruneCall(call, makeMarker, opts, guard);
       if (n > 0) {
         pruned += n;
@@ -550,8 +580,14 @@ export function pruneToolInputs(body, proto, options, guard) {
       if (turnsAfter < opts.errorTurnDelay) continue;
       // Use the threshold (`opts.errorTurnDelay`), not the live `turnsAfter` distance, so the rewritten
       // historic marker stays byte-identical on all later turns and preserves upstream prefix caching.
-      const makeMarker = (len) => "[input pruned: " + len + " chars of failed \""
-        + ascii(String(call.name)) + "\" purged after " + opts.errorTurnDelay + " turns]";
+      const inlineFallback = call.payloadKind !== "object";
+      const makeMarker = (len, text, obj, key) => {
+        const marker = "[input pruned: " + len + " chars of failed \""
+          + ascii(String(call.name)) + "\" purged after " + opts.errorTurnDelay + " turns]";
+        const token = recallTokenForField(recallLabels, obj, key, text,
+          { tool: call.name, inlineFallback });
+        return token ? marker + token : marker;
+      };
       // 不修改调用对应的错误结果；只清调用入参。
       const n = pruneCall(call, makeMarker, opts, guard);
       if (n > 0) pruned += n;

@@ -3,6 +3,8 @@
 import { isInlineOrigin, isToolOutputItem } from "./squeeze.images.js";
 import { utf8Bytes, visitText } from "./squeeze.text.js";
 import { collectResults } from "./squeeze.prune.protocol.js";
+import { recallTokenForField } from "./squeeze.recall.js";
+import { orderPruneCandidates } from "./squeeze.stale.js";
 
 const MAX_NODES = 16384;
 const MAX_BYTES = 16 * 1024 * 1024;
@@ -18,7 +20,10 @@ const stop = () => {
   throw e;
 };
 // Whether the planner must leave a specific writable field verbatim because the preflight saw a
-// lossy marker or an incidental reserved-keyword fragment in it that names no verifiable locator.
+// lossy marker or a reserved-keyword fragment in it. Which fragments pin is governed by
+// `historyPrune.pinMode` ("loose" by default, "strict" restores the 0.4.3 rule): loose pins only
+// real squeeze markers and locator-shaped fragments; a bare omission note names no verifiable
+// locator and does not pin. See LOCATOR_SHAPE below.
 export function isPinnedField(guard, obj, key) {
   if (!guard || !guard.pinnedFields) return false;
   const set = guard.pinnedFields.get(obj);
@@ -69,6 +74,24 @@ const ZH_HUNK = /^\[…消息 ([1-9]\d*) 的文本 ([1-9]\d*) 第 ([1-9]\d*)–(
 const IMAGE = /^\[duplicate image omitted\]\[original: (?:message ([1-9]\d*)|this message) content block ([1-9]\d*(?:\/[1-9]\d*)*), same image\]/;
 const ZH_IMAGE = /^\[重复图片，已省略\]\[原件见 (?:消息 ([1-9]\d*) 内容块 |本条消息内容块 )([1-9]\d*(?:\/[1-9]\d*)*) 的图片，同一张图\]/;
 const LOSSY = /^(?:\[history pruned:|\[truncated|\[historical image omitted\]|\[历史图片，已省略\]|\[stale snapshot:|\[input pruned:|\[structured trim:|image left out here:|已截断|【截断)/;
+// A fragment is *locator-shaped* when it carries the address of a source: a message/text ordinal
+// (`message 4 text 2`, `content block 1`, `消息 4 的文本 2`) or a hunk line range (`lines 1-8
+// unchanged`, `第 1–8 行未变`). Every squeeze-written locator carries one of these, so a fragment
+// that has one might be a malformed locator naming a real source and still pins its field (fail
+// closed). A bare omission note has none of them — `[... 42 lines omitted]`, `lines omitted]`,
+// `chars omitted]`, `已省略`, `见消息`, `同一张图]` — it names no source, no squeeze pass parses
+// it, and trimming it is no different from trimming any other prose in the field. Pinning a whole
+// 54 KB field for one such note at its tail is what capped the historyTrim trial at 42.26%: the
+// fixture's two largest history fields each end in `[... 42 lines omitted]`. `pinMode:"loose"`
+// (default) therefore pins only locator-shaped fragments; `"strict"` keeps the 0.4.3 rule that any
+// unparseable reserved-keyword fragment pins its field. LOSSY markers pin in both modes, and a
+// *parsed* locator pins its source and carrier rows in both modes — those are live references, not
+// pin conservatism, and this mode does not touch them.
+const LOCATOR_SHAPE = /message\s+[1-9]\d*|text\s+[1-9]\d*|content block\s+[1-9]\d*|消息\s*[1-9]\d*|文本\s*[1-9]\d*|内容块\s*[1-9]\d*|lines\s+[1-9]\d*\s*-\s*[1-9]\d*\s+unchanged|第\s*[1-9]\d*\s*[–-]\s*[1-9]\d*\s*行未变/;
+function resolvePinMode(raw) {
+  const v = record(raw) ? raw.pinMode : undefined;
+  return v === "strict" ? "strict" : "loose";
+}
 // Cheap pre-scan for `scan`. Every TOKEN alternative contains at least one of these characters — a
 // bracket or space for the Latin markers, "已" (已省略/已截断), "见" (见消息), "同" (同一张图]) or "【"
 // (【截断). So a long string containing none of them cannot match any marker, and skipping its TOKEN
@@ -78,10 +101,12 @@ const SCAN_GATE = /[[\] 已见同【]/;
 
 // Uses the exact delta writer's ordinal traversal (including its error exclusions). The separate
 // outer JSON walk finds marker *carriers* even in errors, tool args, system or protected metadata.
-function checkReferences(body, rows, proto, spend, budget, msgByteCap) {
+function checkReferences(body, rows, proto, spend, budget, msgByteCap, pinMode) {
   const pinnedRows = new Set(), textSourceRows = new Set(), imagePins = new Set();
-  // Fields carrying a lossy marker or an unparseable reserved-keyword fragment are pinned verbatim;
-  // their row is NOT pinned, so sibling fields and other turns still prune.
+  // Fields carrying a lossy marker or a locator-shaped reserved-keyword fragment are pinned
+  // verbatim; their row is NOT pinned, so sibling fields and other turns still prune. Under
+  // pinMode "loose" (default) a bare incidental fragment does not pin at all (see LOCATOR_SHAPE);
+  // under "strict" any unparseable fragment pins, as in 0.4.3.
   const pinnedFields = new Map();
   // Objects carrying a signed/thinking/reasoning field. Their siblings stay eligible; the planner
   // only refuses to replace a value owned by one of these (e.g. a signed text part in a tool_result).
@@ -163,7 +188,9 @@ function checkReferences(body, rows, proto, spend, budget, msgByteCap) {
       const width = Math.min(256, text.length - hit.index);
       spend(8 * width + 1);
       const part = text.slice(hit.index, hit.index + width);
-      // Lossy/incidental hits pin only their own carrier field; a parsed locator below pins its source.
+      // A lossy marker pins its own carrier field in both pin modes; an incidental fragment pins
+      // only in strict mode or when it is locator-shaped (see the unparseable branch below). A
+      // parsed locator below pins its source.
       const pinCarrier = () => {
         // A lossy marker or incidental fragment needs only its field left verbatim (no verifiable
         // locator), so pin that exact field and, when unidentifiable, fall back to the whole row.
@@ -193,9 +220,13 @@ function checkReferences(body, rows, proto, spend, budget, msgByteCap) {
         else if ((m = EDGE.exec(part) || ZH_EDGE.exec(part))) kind = "edge";
         else if ((m = HUNK.exec(part) || ZH_HUNK.exec(part))) kind = "hunk";
         else {
-          // Unparseable/incidental reserved-keyword fragment (e.g. `[9 lines omitted]`, `lines omitted]`,
-          // `...[truncated]`, `已省略`): pin only this field, never fail the whole request.
-          pinCarrier();
+          // Unparseable reserved-keyword fragment. Strict mode pins the field, as in 0.4.3. Loose
+          // mode (default) pins only when the fragment is locator-shaped — it carries a
+          // message/text ordinal or a hunk line range, so it might be a malformed locator naming
+          // a real source. A bare omission note (`[9 lines omitted]`, `lines omitted]`, `已省略`)
+          // names no source, so it does not pin and the field trims/prunes like any other prose.
+          // (`...[truncated]` never reaches here: it matches LOSSY above and pins in both modes.)
+          if (pinMode === "strict" || LOCATOR_SHAPE.test(part)) pinCarrier();
           continue;
         }
         // A parsed locator that cannot be validated MUST still fail closed (dangling/out-of-range row,
@@ -287,7 +318,7 @@ function checkReferences(body, rows, proto, spend, budget, msgByteCap) {
   }
   walk(body, -1, 0, null, null, true);
   return { pinnedRows, textSourceRows, imagePins, pinnedFields, protectedObjs, hasReference,
-    protected: wholeProtected, protectedThroughRow, cacheRows, msgBytes,
+    protected: wholeProtected, protectedThroughRow, cacheRows, msgBytes, pinMode,
     referenceFinalRow, referenceForward };
 }
 
@@ -355,7 +386,7 @@ export function preparePrune(body, proto, raw, hostOpts) {
   const tailTrigger = integer(rawWatermark, trigger, 1024, MAX_BYTES);
   // The message byte count saturates at the threshold, so a request already above it stops counting
   // its remaining strings. `bypass` never reads the count, so it does not pay for one at all.
-  const ref = checkReferences(body, rows, proto, spend, budget, tailMode === "bypass" ? 0 : tailTrigger);
+  const ref = checkReferences(body, rows, proto, spend, budget, tailMode === "bypass" ? 0 : tailTrigger, resolvePinMode(raw));
   const finalRow = rows.length - 1;
   let protectedThroughRow = ref.protectedThroughRow;
   let tailBypassed = false;
@@ -371,23 +402,39 @@ export function preparePrune(body, proto, raw, hostOpts) {
     tailBypassed = mid < ref.protectedThroughRow;
   }
   return { ...ref, protectedThroughRow, tailBypassed, rows, spend, budget, trigger, target,
-    batchBytes, min: integer(raw.minFieldBytes, 4096, 256, 1024 * 1024) };
+    batchBytes, min: integer(raw.minFieldBytes, 4096, 256, 1024 * 1024),
+    // Weak pin set for fold superseders (squeeze.snapshots.js): rows whose
+    // snapshot target survives as a head cut + recall token rather than whole.
+    // historyTrim may cut them (the cut is byte-identical to the slim
+    // placeholder the row went out as last turn); planPrune must not marker
+    // them. Populated by foldSnapshots; empty until then.
+    foldSupersederRows: new Set() };
 }
 
 // Marker for one prunable field. Printable ASCII with at most two JSON escapes, and shorter than the
-// original wire bytes (checked by the caller), so it never lengthens the request.
+// original wire bytes (checked by the caller), so it never lengthens the request. A recall token
+// (after the closing bracket) names the sidecar-log label the original was stored under, when the
+// pre-pass logged this exact field.
 function markerFor(f, guard) {
   const name = String(f.name || "").slice(0, 40).replace(/[^a-zA-Z0-9_.-]/g, "");
   const marker = "[history pruned: " + f.obj[f.key].length + " chars" +
     (name ? ' from tool "' + name + '"' : "") + "; success: " + f.signal + "]";
-  guard.spend(1 + marker.length);
-  return f.bytes <= marker.length + 2 ? null : marker;
+  const token = recallTokenForField(guard && guard.recallMap, f.obj, f.key, f.obj[f.key], { tool: f.name });
+  const full = token ? marker + token : marker;
+  guard.spend(1 + full.length);
+  return f.bytes <= full.length + 2 ? null : full;
 }
 
 // Whether one candidate may be rewritten: big enough, not pinned by a live reference or a lossy
 // marker, outside the cached prefix a message-row breakpoint protects, and not owned by a signed block.
+// A weak-pinned fold superseder (guard.foldSupersederRows) is also excluded: the fold marker names
+// it as the surviving snapshot, so replacing it with a prune marker would leave the marker
+// pointing at a stub. historyTrim alone may cut it — the weak pin's whole point is that the cut
+// is byte-identical to the form the row already went out as.
 function eligible(f, guard) {
-  return f.bytes >= guard.min && !guard.pinnedRows.has(f.row) && !isPinnedField(guard, f.obj, f.key)
+  return f.bytes >= guard.min && !guard.pinnedRows.has(f.row)
+    && !(guard.foldSupersederRows && guard.foldSupersederRows.has(f.row))
+    && !isPinnedField(guard, f.obj, f.key)
     && !isProtectedRow(guard, f.row) && !isProtectedObj(guard, f.obj);
 }
 
@@ -398,7 +445,19 @@ export function planPruneStrict(rows, proto, guard) {
   // A protected request is never pruned, whichever caller reaches here (the middleware already
   // returns earlier; this keeps pruneHistory and any direct caller fail-closed too).
   if (guard.protected) return [];
-  const { candidates, totalBytes } = collectResults(rows, proto, guard.spend);
+  const { candidates: rawCandidates, totalBytes } = collectResults(rows, proto, guard.spend);
+  // Entity-label staleness ordering (squeeze.stale.js): superseded results are
+  // pruned before merely old or large ones, and a still-current (sticky) large
+  // result is pruned last — kept longer, not kept forever. Best-effort: any
+  // failure in scoring returns the candidates in their existing row order, so
+  // scoring can never abort a prune or change what the batch loop does. The
+  // order is computed from the pristine inbound body (supersession is
+  // monotonic — a newer same-entity result stays in the request), so the
+  // cache-aligned batches keep the same leading candidates across turns; see
+  // squeeze.stale.js for the one bounded exception (sticky flip on a ranged
+  // re-read). The batch and legacy loops below both iterate `candidates`.
+  let candidates = rawCandidates;
+  try { candidates = orderPruneCandidates(rawCandidates, rows, proto); } catch { candidates = rawCandidates; }
   const plan = [];
   let remaining = totalBytes;
   if (remaining < guard.trigger) return plan;

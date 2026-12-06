@@ -1,6 +1,7 @@
 // Offline sanitized replay & acceptance harness for magpie-squeeze.
 //
 //   node scripts/replay.mjs [--fixture <path>] [--options '<json>'] [--json]
+//     [--summarize-stub]
 //
 // Replays `onRequest` sequentially across every turn of a synthetic, sanitized multi-turn
 // coding-agent session, measuring per-turn and aggregate compression, stage counts and the
@@ -9,12 +10,19 @@
 // invalidated by a rewrite. Prints a human-readable table, or raw JSON with `--json`.
 //
 // No network, no model calls, no sharp: it only exercises the middleware's pure rewrites.
+// `--summarize-stub` additionally runs the L2 summarization stage before the middleware on
+// each turn, with a deterministic stub summarizer (a stand-in, NOT a model: it returns a
+// canned summary derived from the prompt's row count). Gates still come from
+// `--options '{"summarize": {...}}'` — with the default gates the stub never fires on this
+// tool-heavy fixture, because its prose share is ~0%; pass demo thresholds explicitly to
+// measure the mechanism, and label the result as a stub measurement.
 
 import { readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { onRequest } from "../squeeze.middleware.js";
 import { measureWireBytes, getMetricsSnapshot, resetMetrics } from "../squeeze.metrics.js";
+import { runSummarization } from "../squeeze.summary.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_FIXTURE = resolve(HERE, "..", "test", "fixtures", "sanitized-session.json");
@@ -32,6 +40,8 @@ function parseArgs(argv) {
       catch (e) { throw new Error("--options is not valid JSON: " + e.message); }
     } else if (a === "--json") {
       args.json = true;
+    } else if (a === "--summarize-stub") {
+      args.summarizeStub = true;
     } else if (a === "--help" || a === "-h") {
       args.help = true;
     } else {
@@ -76,7 +86,21 @@ function percent(saved, before) {
   return Math.round((saved / before) * 10000) / 100;
 }
 
-export function runReplay(fixturePath, userOptions) {
+// Deterministic stub summarizer for `--summarize-stub`: a STAND-IN, not a model. It
+// returns a canned summary whose only varying input is the prompt's row count, so replay
+// stays deterministic and offline. It proves the gates → span → replace mechanics and the
+// byte effect of replacing a span with a short checkpoint; it says nothing about real
+// summary quality.
+export function stubSummarize(promptBody) {
+  const rows = promptBody.messages || promptBody.input || promptBody.contents || [];
+  return "[stub summary] Covered " + (rows.length - 1) + " history rows. Progress: the session "
+    + "continued across turns with cache-aligned pruning on. Decisions: keep deterministic "
+    + "pruning before any summary. Constraints: none recorded. Remaining work: continue the "
+    + "session. Critical data: none. Sources: [source: user words] for the task goal; "
+    + "[source: tool output] for file contents.";
+}
+
+export async function runReplay(fixturePath, userOptions, { summarizeStub = false } = {}) {
   const turns = loadTurns(fixturePath);
   const baseOptions = { ...DEFAULT_OPTIONS, ...(userOptions || {}) };
   // Use the shared collector the middleware records into; reset first so a caller sees only this run.
@@ -96,6 +120,21 @@ export function runReplay(fixturePath, userOptions) {
       report(code, count) { reportCode = code; reportCount = count; },
     };
     let crashed = false;
+    let summarized = false;
+    let summarySavedChars = 0;
+    // L2 summarization runs before the middleware, like the Bun hook does in production
+    // (the middleware is sync and cannot call a model). Only with --summarize-stub, and
+    // only when the gates in ctx.options.summarize pass.
+    if (summarizeStub) {
+      ctx.summarize = stubSummarize;
+      try {
+        const res = await runSummarization(body, ctx);
+        summarized = res.applied === true;
+        summarySavedChars = summarized ? res.savedChars : 0;
+      } catch {
+        summarized = false;
+      }
+    }
     // The middleware may emit `squeeze: ...` debug/metrics lines to stdout. Keep the harness's own
     // output (table or pure JSON) clean by diverting those to stderr for the duration of the call.
     const realLog = console.log;
@@ -135,6 +174,8 @@ export function runReplay(fixturePath, userOptions) {
       reportCode,
       reportCount,
       crashed,
+      summarized,
+      summarySavedChars,
     });
     prevRewrittenHistory = rewrittenMessages;
   }
@@ -148,6 +189,8 @@ export function runReplay(fixturePath, userOptions) {
     prefixReusedTurns: 0,
     prefixInvalidatedTurns: 0,
     crashes: 0,
+    summaries: 0,
+    summarySavedChars: 0,
     skipReasons: {},
     stages: {},
   };
@@ -156,6 +199,7 @@ export function runReplay(fixturePath, userOptions) {
     agg.afterBytes += r.afterBytes;
     agg.savedBytes += r.savedBytes;
     agg.crashes += r.crashed ? 1 : 0;
+    if (r.summarized) { agg.summaries += 1; agg.summarySavedChars += r.summarySavedChars || 0; }
     if (r.prefixReused === true) agg.prefixReusedTurns += 1;
     else if (r.prefixReused === false) agg.prefixInvalidatedTurns += 1;
     agg.skipReasons[r.skipReason] = (agg.skipReasons[r.skipReason] || 0) + 1;
@@ -200,10 +244,14 @@ function printHuman(result) {
     + aggregate.prefixInvalidatedTurns + " invalidated");
   console.log("skip reasons: " + JSON.stringify(aggregate.skipReasons));
   console.log("stages: " + JSON.stringify(aggregate.stages));
+  if (aggregate.summaries > 0) {
+    console.log("summaries (stub): " + aggregate.summaries + " applied, "
+      + aggregate.summarySavedChars + " chars replaced by checkpoints");
+  }
   console.log("crashes: " + aggregate.crashes);
 }
 
-function main() {
+async function main() {
   let args;
   try {
     args = parseArgs(process.argv.slice(2));
@@ -212,10 +260,10 @@ function main() {
     process.exit(2);
   }
   if (args.help) {
-    console.log("usage: node scripts/replay.mjs [--fixture <path>] [--options '<json>'] [--json]");
+    console.log("usage: node scripts/replay.mjs [--fixture <path>] [--options '<json>'] [--json] [--summarize-stub]");
     return;
   }
-  const result = runReplay(args.fixture, args.options);
+  const result = await runReplay(args.fixture, args.options, { summarizeStub: !!args.summarizeStub });
   if (args.json) {
     process.stdout.write(JSON.stringify(result, null, 2) + "\n");
   } else {

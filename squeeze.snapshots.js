@@ -20,10 +20,32 @@
 //   - only historical rows (before the current turn) are ever folded.
 //
 // When the prune preflight ran, the superseding row is pinned in `guard` so historyTrim and
-// planPrune in the same request cannot wipe out the very snapshot the marker points at.
-import { signed, visitText } from "./squeeze.text.js";
+// planPrune in the same request cannot wipe out the very snapshot the marker points at. The
+// pin has two strengths (prefix freeze, borrow #4):
+//   - STRONG (`guard.pinnedRows`): the row stays whole. This is the rule for a superseder the
+//     model has never seen in full before (a first sighting, or anything without a recall
+//     label): the marker's target survives verbatim, exactly as before.
+//   - WEAK (`guard.foldSupersederRows`): the row may be head-cut by historyTrim, but planPrune
+//     must not marker it and no other stage may rewrite it (the row stays in
+//     `guard.textSourceRows`, so fold/images/structured/input stages keep their existing
+//     "do not touch this row" treatment). The weak pin applies only when the superseder is a
+//     PROVEN RE-READ whose next-turn historyTrim cut is byte-identical to the slim
+//     placeholder it went out as last turn: same content seen in an earlier row of the same
+//     target group, large enough to have been slimmed, slim on, historyTrim on in head mode
+//     with the same head length and no blank-line folding. Then the cut reproduces last
+//     turn's bytes exactly — the prefix survives instead of being invalidated by a row that
+//     comes back whole. Anything short of that proof keeps the strong pin (fail closed):
+//     slim off (safe preset), recall off, no label, first sighting, head-tail/structured
+//     trim, or a custom slim head length. The marker's target still survives under a weak
+//     pin — as head + recall token, with the full original in the append-only log — it is
+//     the whole original that stops being re-sent, not the evidence.
+import { signed, visitText, isProseError } from "./squeeze.text.js";
 import { hasProtectedFields, isPinnedField } from "./squeeze.prune.js";
 import { hasRewriteMarker } from "./squeeze.chunks.js";
+import { recallLabelFor, recallTokenForField } from "./squeeze.recall.js";
+import { resolveSlimOptions, isSlimEligible } from "./squeeze.slim.js";
+import { resolveOptions as resolveHistoryTrimOptions } from "./squeeze.history.js";
+import { READ_TOOL_NAMES, entityFor, coversRange } from "./squeeze.stale.js";
 
 const MAX_ROWS = 4096;
 const MAX_FIELDS = 4096;
@@ -33,7 +55,6 @@ const MAX_TARGET = 96;
 const DEFAULT_MIN_BYTES = 512;
 const BYTE_SCAN_LIMIT = 1 << 20;
 
-const READS = new Set(["Read", "read", "read_file", "view_file", "View"]);
 const SHELLS = new Set(["Bash", "bash", "run_command", "execute"]);
 // Directory / search tools: only the arguments that decide *which* result set a call returns take
 // part in the target key, so an unrelated knob never merges two different targets.
@@ -122,43 +143,27 @@ function sanitize(text, max) {
   return out.trimEnd();
 }
 
-function numberOf(args, keys) {
-  for (const key of keys) {
-    const v = args[key];
-    if (typeof v === "number" && Number.isFinite(v)) return v;
-  }
-  return null;
+function readTarget(name, args) {
+  const info = entityFor(name, args);
+  if (!info || info.kind !== "document") return null;
+  // The group key is the document entity (info.shape), not the tool name: a
+  // re-read of the same file by any tool joins this group (see documentTarget
+  // below). The key is internal — the model-visible marker uses `display`.
+  return { group: "read", key: info.shape, display: info.path, range: info.range,
+    contentBearing: true };
 }
 
-// The line range a read covers; no range parameter at all means the whole file (end = Infinity).
-function rangeOf(args) {
-  const start = numberOf(args, ["offset", "start_line", "StartLine", "startLine"]);
-  const limit = numberOf(args, ["limit", "line_count", "LineCount"]);
-  const end = numberOf(args, ["end_line", "EndLine", "endLine"]);
-  if (start === null && limit === null && end === null) return { start: 1, end: Infinity };
-  const s = start === null || start <= 0 ? 1 : Math.floor(start);
-  const e = end !== null ? Math.max(s, Math.floor(end))
-    : limit !== null ? s + Math.max(1, Math.floor(limit)) - 1 : Infinity;
-  return { start: s, end: e };
-}
-
-// A newer read supersedes an older one only when it is full-file, identical in range, or strictly
-// wider. 1-50 and 51-100 of one file are different snapshots and never fold each other.
-function coversRange(newer, older) {
-  if (!newer || !older) return false;
-  if (newer.start > older.start) return false;
-  if (older.end === Infinity) return newer.end === Infinity;
-  return newer.end >= older.end;
-}
-
-function readTarget(args) {
-  if (!record(args)) return null;
-  let path = null;
-  for (const key of ["file_path", "path", "TargetFile", "AbsolutePath"]) {
-    if (typeof args[key] === "string" && args[key]) { path = args[key].trim(); break; }
-  }
-  if (!path || path.length > 4096) return null;
-  return { group: "read", key: "read\u0000" + path, display: path, range: rangeOf(args) };
+// A result from a tool this pass never recognised, whose arguments still carry
+// a path: it is a document entity (same group key as a read of that file), but
+// its result is not known to contain the file, so it can be folded (as the
+// older copy, when a newer read supersedes it) but never supersedes on its own.
+// Entity-label staleness (squeeze.stale.js): the entity, not the tool name,
+// decides the group; content-bearing decides the superseder.
+function documentTarget(name, args) {
+  const info = entityFor(name, args);
+  if (!info || info.kind !== "document") return null;
+  return { group: "document", key: info.shape, display: info.path, range: info.range,
+    contentBearing: false };
 }
 
 function dirTarget(name, args) {
@@ -177,7 +182,7 @@ function dirTarget(name, args) {
   if (!parts.length) return null;
   return {
     group: "dir", key: "dir\u0000" + name + "\u0000" + parts.join("\u0001"),
-    display: name + " " + parts.join(" "),
+    display: name + " " + parts.join(" "), contentBearing: true,
   };
 }
 
@@ -191,17 +196,17 @@ function shellTarget(args) {
   if (SHELL_FORBIDDEN.test(command) || SHELL_MUTATING.test(command)) return null;
   for (const prefix of SHELL_READONLY) {
     if (command === prefix || (command.startsWith(prefix) && /\s/.test(command[prefix.length]))) {
-      return { group: "shell", key: "shell\u0000" + command, display: command };
+      return { group: "shell", key: "shell\u0000" + command, display: command, contentBearing: true };
     }
   }
   return null;
 }
 
 function targetOf(name, args) {
-  if (READS.has(name)) return readTarget(args);
+  if (READ_TOOL_NAMES.has(name)) return readTarget(name, args);
   if (SHELLS.has(name)) return shellTarget(args);
   if (DIRS.has(name)) return dirTarget(name, args);
-  return null;
+  return documentTarget(name, args);
 }
 
 // ---------------------------------------------------------------------------
@@ -368,10 +373,17 @@ function collect(rows, proto, minBytes) {
   return out;
 }
 
-function markerFor(entry, top, topOrdinal) {
-  return "[stale snapshot: " + entry.text.length + " chars of \""
+function markerFor(entry, top, topOrdinal, map) {
+  const marker = "[stale snapshot: " + entry.text.length + " chars of \""
     + sanitize(entry.target.display, MAX_TARGET) + "\" superseded by message "
     + (top.row + 1) + " text " + topOrdinal + "]";
+  // The recall token goes AFTER the closing bracket: the snapshotFold marker regex requires the
+  // marker to end "... superseded by message N text K]".
+  const hint = (entry.target.group === "read" || entry.target.group === "document")
+    ? { path: entry.target.display }
+    : entry.target.group === "shell" ? { command: entry.target.display } : null;
+  const token = recallTokenForField(map, entry.obj, entry.key, entry.text, hint);
+  return token ? marker + token : marker;
 }
 
 // Position within the request: row first, then text ordinal inside the row.
@@ -386,9 +398,10 @@ function precedes(a, b, ordA, ordB) {
  * @param proto    "anthropic" | "chat" | "responses" | "gemini"
  * @param options  request options; `snapshotFold: false` disables it, `minBytes` sets the floor
  * @param guard    the historyPrune preflight result (or null): pins what must stay verbatim
+ * @param recallMap the middleware pre-pass label map (or null); used when guard is null
  * @returns how many fields were folded
  */
-export function foldSnapshots(body, proto, options, guard) {
+export function foldSnapshots(body, proto, options, guard, recallMap) {
   const o = record(options) ? options : {};
   // Default-on: only an explicit `false` disables it. A request that turned historyPrune off keeps
   // its history byte-identical unless snapshot folding was asked for by name.
@@ -416,29 +429,75 @@ export function foldSnapshots(body, proto, options, guard) {
     if (isPinnedField(guard, entry.obj, entry.key)) continue;
     if (guard && (guard.pinnedRows.has(entry.row) || guard.textSourceRows.has(entry.row))) continue;
     if (guard && Number.isInteger(guard.protectedThroughRow) && entry.row <= guard.protectedThroughRow) continue;
-    if (entry.failed || failureEnvelope(entry.text)) continue; // neither a snapshot nor a superseder
+    if (entry.failed || failureEnvelope(entry.text) || isProseError(entry.text)) continue; // neither a snapshot nor a superseder
     let list = groups.get(entry.target.key);
     if (!list) groups.set(entry.target.key, (list = []));
     list.push(entry);
   }
 
-  const plans = [], supersedes = new Set();
+  const plans = [], supersedes = new Set(), weakSupersedes = new Set();
+  // Weak-pin identity, resolved once per request (see header): the next-turn
+  // historyTrim cut reproduces the arrival slim placeholder byte-identically
+  // only when slim is on, historyTrim is on in head mode with the same head
+  // length, and no blank-line folding rewrites the cut. `historyTrim`
+  // missing means default-on (the middleware resolves it the same way);
+  // `slimOnArrival` missing means default-on too.
+  const recallMapAll = recallMap || (guard && guard.recallMap);
+  const trimResolved = resolveHistoryTrimOptions(o.historyTrim === undefined ? true : o.historyTrim, proto);
+  const slimOpts = resolveSlimOptions(o.slimOnArrival,
+    trimResolved ? trimResolved.maxToolLength : 2000);
+  const weakIdentity = slimOpts !== null && trimResolved !== null
+    && trimResolved.truncationMode === "head" && trimResolved.foldBlankLines !== true
+    && slimOpts.headChars === trimResolved.maxToolLength;
   for (const list of groups.values()) {
     if (list.length < 2) continue;
     for (const entry of list) entry.ordinal = ordinalOf(entry.item, proto, entry.obj, entry.key);
     list.sort((a, b) => b.row - a.row || b.ordinal - a.ordinal);
-    // The newest eligible result is the snapshot every older copy points at; it is never folded.
-    const top = list[0];
+    // The superseder is the newest CONTENT-BEARING result: a read of the file, a
+    // read-only inspection, or a directory/search result — something whose text
+    // actually contains the snapshot it replaces. A result from an unrecognised
+    // tool with a path argument joins the group (document entity) and can be
+    // folded, but it never supersedes: the marker it would point at does not
+    // contain the file. A group with no content-bearing entry folds nothing.
+    const top = list.find((e) => e.target.contentBearing);
+    if (!top) continue;
     const topOrdinal = top.ordinal;
+    // No ordinal means visitText never reached the superseding field (budget cut-off, or a
+    // content array longer than its 256-block walk): the marker would name "text 0", which
+    // does not exist. Skip the whole group instead of writing a dangling marker.
+    if (topOrdinal === 0) continue;
     for (let i = 1; i < list.length; i++) {
       const older = list[i];
       if (!precedes(older.row, top.row, older.ordinal, topOrdinal)) continue;
       if (older.row >= end) continue; // never touch the current turn's own output
-      if (top.target.group === "read" && !coversRange(top.target.range, older.target.range)) continue;
-      const marker = markerFor(older, top, topOrdinal);
+      // Range coverage applies whenever both entries carry a range (read and
+      // document groups): a newer ranged read never folds a full-file older
+      // copy, and a newer full-file read covers any older range. Shell/dir
+      // groups carry no range and skip this check, as before.
+      if (top.target.range && older.target.range && !coversRange(top.target.range, older.target.range)) continue;
+      const marker = markerFor(older, top, topOrdinal, recallMapAll);
       if (!wireShorter(marker, older.text)) continue;
       plans.push({ entry: older, marker });
       supersedes.add(top);
+    }
+    if (!supersedes.has(top)) continue;
+    // Weak pin? Only when the superseder is a proven re-read: its recall label
+    // already appears on an earlier entry of the same target group (same file,
+    // identical content — the model saw that exact original in full on its
+    // first sighting), and it is slim-eligible at the resolved floor. The
+    // label lookup is by object identity in the pre-pass map, so it still
+    // names the original even after the older entries above were replaced by
+    // markers. Anything unproven keeps the strong pin.
+    if (weakIdentity && recallMapAll) {
+      const label = recallLabelFor(recallMapAll, top.obj, top.key);
+      if (label) {
+        const earlier = new Set();
+        for (let j = 1; j < list.length; j++) {
+          const l = recallLabelFor(recallMapAll, list[j].obj, list[j].key);
+          if (l) earlier.add(l);
+        }
+        if (isSlimEligible(top.text, label, earlier, slimOpts.minChars)) weakSupersedes.add(top);
+      }
     }
   }
 
@@ -447,10 +506,16 @@ export function foldSnapshots(body, proto, options, guard) {
   // Pin the row each marker points at, so historyTrim and planPrune in this same request cannot
   // wipe out the snapshot the marker names. Only historical rows need this: the current turn is
   // never trimmed or pruned, so pinning it would only disable this turn's own dedupe.
+  // A weak-pinned row goes to foldSupersederRows instead of pinnedRows: historyTrim may head-cut
+  // it to the placeholder bytes it already went out as, while planPrune still must not marker
+  // it (see eligible() in squeeze.prune.js). Both strengths stay in textSourceRows, so the
+  // fold/images/structured/input stages keep the row untouched.
   if (guard && plans.length) {
+    if (!guard.foldSupersederRows) guard.foldSupersederRows = new Set();
     for (const top of supersedes) {
       if (top.row >= end) continue;
-      guard.pinnedRows.add(top.row);
+      if (weakSupersedes.has(top)) guard.foldSupersederRows.add(top.row);
+      else guard.pinnedRows.add(top.row);
       guard.textSourceRows.add(top.row);
     }
   }

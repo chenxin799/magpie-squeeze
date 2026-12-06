@@ -4,6 +4,11 @@ import fs from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { planImages } from "./squeeze.images.js";
+import { cloneBody, restoreBody } from "./squeeze.text.js";
+import { collectRecallEntries, resolveRecallOptions } from "./squeeze.recall.js";
+import { appendEntries, storeRoot } from "./squeeze.recall.store.js";
+import { runSummarization } from "./squeeze.summary.js";
+import { applyPreset } from "./squeeze.presets.js";
 
 const DEFAULTS = {
   maxEdge: 1568, quality: 82, minBytes: 65536, keepPng: true, selfTimeoutMs: 2500, debug: false,
@@ -36,6 +41,35 @@ const MEMO_MAX_KEY_CHARS = 4 * 1024 * 1024; // do not hash/memoise originals who
 
 function bytesOf(b64) {
   return Math.floor(b64.length * 3 / 4) - (b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0);
+}
+
+// Reversible pruning (see squeeze.recall.js / squeeze.recall.store.js): log the originals the
+// middleware may destroy, while the body is still pristine — the hook runs before the
+// middleware. Best-effort and deadline-guarded: at most 1 MiB of new log text per request, and
+// it never throws into the request path. Entries already in the log (same content hash) are
+// skipped by the store, so re-logging the same field on later turns is a no-op.
+const RECALL_MAX_NEW_CHARS = 1024 * 1024;
+function logRecallCandidates(body, ctx, o, start) {
+  const opts = resolveRecallOptions(o.recall);
+  if (!opts.enabled) return;
+  if (performance.now() - start > 400) return; // leave the hook's budget for images
+  let entries;
+  try { entries = collectRecallEntries(body, ctx.protocol, o); } catch { return; }
+  if (!entries.length) return;
+  let chars = 0;
+  const fresh = [];
+  for (const e of entries) {
+    if (chars + e.text.length > RECALL_MAX_NEW_CHARS) break;
+    chars += e.text.length;
+    fresh.push(e);
+  }
+  if (!fresh.length) return;
+  let session = null;
+  try { session = ctx.session == null ? null : String(ctx.session).slice(0, 128); } catch { session = null; }
+  try {
+    appendEntries(storeRoot(), fresh, opts, session);
+  } catch { /* log failure must never fail the request */ }
+  if (o.debug) console.log(`squeeze(hooks): recall logged ${fresh.length} candidates`);
 }
 
 function recipeSettings(mime, o) {
@@ -391,19 +425,61 @@ async function compress(slots, o, request, stats) {
 }
 
 export async function onRequest(body, ctx) {
+  // Transaction snapshot (P1), as in the middleware: the hook mutates slots in place
+  // (omit()/put()), so a throw after the first mutation must restore the request as sent.
+  let snapshot = null;
   try {
     if (!body || typeof body !== "object" || !ctx || ctx.signal?.aborted) return;
+    try { snapshot = cloneBody(body); } catch { snapshot = null; }
     const start = performance.now();
-    const o = Object.assign({}, DEFAULTS, ctx.options || {});
+    // Presets resolve here, as in the middleware: `preset: "safe"` fills its values underneath
+    // the user's explicit options (see squeeze.presets.js). The resolved options are also what
+    // runSummarization sees — it reads `ctx.options.summarize` / `ctx.options.recall` directly,
+    // so it gets the same resolved view instead of the raw host options.
+    const resolvedOptions = applyPreset(ctx.options || {});
+    const o = Object.assign({}, DEFAULTS, resolvedOptions);
+    // Log recall candidates before any image work: the hook sees the pristine body, and the
+    // early return below (no image slots) must not skip logging.
+    logRecallCandidates(body, ctx, o, start);
+    // LLM summarization (L2): the only stage that caps absolute growth. It runs here, in the
+    // async Bun hook, because the sync moejs middleware cannot call a model. Default off (no
+    // summarizer is configured); double-gated, transaction-scoped, fail-closed — a failed,
+    // empty or slow summary leaves the request byte-identical. It has its own timeoutMs
+    // (default 60 s), separate from the image deadline below: a real summary call takes
+    // seconds, and bounding it by the 2500 ms image deadline would abort every call. The
+    // gates make it rare (only past 80% of the window), but a slow summary can still starve
+    // the image work below, whose deadline is measured from `start`.
+    let summarySaved = 0;
+    let summaryApplied = false;
+    try {
+      const res = await runSummarization(body, { ...ctx, options: resolvedOptions });
+      if (res.applied) {
+        summaryApplied = true;
+        summarySaved = Math.max(0, res.savedChars);
+        // Audit the summary itself in the recall log (the span's originals were logged
+        // above, from the pristine body). Best-effort: logging must never fail the request.
+        try {
+          let session = null;
+          try { session = ctx.session == null ? null : String(ctx.session).slice(0, 128); } catch { session = null; }
+          appendEntries(storeRoot(),
+            [{ label: res.summaryLabel, text: res.summaryText, tool: "summarize" }],
+            resolveRecallOptions(o.recall), session);
+        } catch { /* summary audit logging must never fail the request */ }
+        if (o.debug) console.log(`squeeze(hooks): summary applied span=${res.spanRows} rows saved=${summarySaved}`);
+      }
+    } catch { /* summarization must never fail the request */ }
     // The hook runs before the middleware, so its duplicate excavation is governed by the same
     // transaction: a planner that ran out of budget while certifying the history planned nothing.
     const slots = planImages(body, ctx.protocol, o, { failed: false });
     if (!slots.length) {
-      ctx.report?.("empty", 0);
+      // No image work, but a summary may still have rewritten the request: hand the body back
+      // so the gateway sees the change instead of taking the `unchanged` fast path.
+      ctx.report?.(summaryApplied ? "ready" : "empty", summarySaved);
+      if (summaryApplied) return body;
       return;
     }
 
-    const stats = { saved: 0 };
+    const stats = { saved: summarySaved };
     const candidates = [];
     let omitted = 0;
     for (const slot of slots) {
@@ -441,6 +517,7 @@ export async function onRequest(body, ctx) {
     // "something changed"; an unchanged request then takes the gateway's `unchanged` fast path.
     if (stats.saved > 0) return body;
   } catch (e) {
+    if (snapshot) restoreBody(body, snapshot);
     console.log("squeeze(hooks): " + String(e));
   }
 }

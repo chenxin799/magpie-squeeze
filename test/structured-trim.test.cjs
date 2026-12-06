@@ -275,7 +275,7 @@ test("onRequest: structuredTrim distils old history, never the current or latest
   const log = tapLog();
   const body = anthBody(log, "short current");
   const before = byteLen(body);
-  middleware.onRequest(body, { protocol: "anthropic", options: { structuredTrim: true, historyPrune: false, toolDedupe: false } });
+  middleware.onRequest(body, { protocol: "anthropic", options: { historyTrim: false, structuredTrim: true, historyPrune: false, toolDedupe: false } });
   const distilled = body.messages[2].content[0].content;
   assert.notEqual(distilled, log, "oldest history row distilled");
   assert.match(distilled, MARKER);
@@ -444,7 +444,7 @@ test("safety: distilling nested tool blocks never mutates the caller's body", as
   assert.equal(chatRow.content, log, "chat: the caller's tool row is untouched");
 });
 
-test("safety: empty options never rewrite; non-boolean structuredTrim never enables", async () => {
+test("safety: structuredTrim never enables without an explicit true (historyTrim isolated)", async () => {
   const log = tapLog();
   const mk = () => ({ messages: [
     { role: "user", content: "go" },
@@ -453,12 +453,19 @@ test("safety: empty options never rewrite; non-boolean structuredTrim never enab
     { role: "assistant", content: [{ type: "tool_use", id: "c1", name: "bash", input: {} }] },
     { role: "user", content: [{ type: "tool_result", tool_use_id: "c1", content: "short" }] },
   ] });
-  for (const options of [{}, { structuredTrim: "true" }, { structuredTrim: 1 }, { structuredTrim: null }]) {
+  // historyTrim is default-on and would rewrite the history log, so it is isolated out here:
+  // this test locks down structuredTrim gating only.
+  for (const options of [{ historyTrim: false }, { structuredTrim: "true", historyTrim: false }, { structuredTrim: 1, historyTrim: false }, { structuredTrim: null, historyTrim: false }]) {
     const b = mk();
     const before = JSON.stringify(b);
     middleware.onRequest(b, { protocol: "anthropic", options: clone(options) });
     assert.equal(JSON.stringify(b), before, JSON.stringify(options) + ": byte-identical");
   }
+  // And the true default ({}) now trims via historyTrim — but never distils (no structured marker).
+  const def = mk();
+  middleware.onRequest(def, { protocol: "anthropic", options: {} });
+  assert.match(def.messages[2].content[0].content, /\.\.\.\[truncated\]( \[recall: [^\]]+\])?$/, "default trims the old result");
+  assert.doesNotMatch(def.messages[2].content[0].content, MARKER, "default does not distil");
 });
 
 // ---------------------------------------------------------------------------

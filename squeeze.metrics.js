@@ -6,11 +6,14 @@
 //     也不会进入快照或环形缓冲。
 //   - recent 环形缓冲最多 64 条紧凑摘要，供进程内 observability 使用。
 
-export const SKIP_REASONS = ["none", "not_writable", "protected", "prune_pass", "no_savings", "error"];
+export const SKIP_REASONS = ["none", "not_writable", "protected", "prune_pass", "no_savings", "error",
+  // P1 transaction + deadline: aborts that restore the request byte-identical.
+  "timeout", "cancelled"];
 
 export const STAGES = [
   "historyTrim", "historyPrune", "historyImages", "toolDedupe",
   "truncate", "imgDedupe", "snapshotFold", "structuredTrim", "inputPrune",
+  "slim", "egressGate",
 ];
 
 // Request-level security-observability counts. Structural quantities only — how many messages and

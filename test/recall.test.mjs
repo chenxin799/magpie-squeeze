@@ -1,0 +1,492 @@
+// Tests for reversible pruning (append-only log + recall).
+//
+// Run: node --test test/recall.test.mjs
+//
+// Covers: label/hash determinism and facets, store append-only semantics and bounds,
+// keyword search, the candidate enumerator (pairing + JSON-string args), the middleware
+// marker threading (historyPrune / historyTrim / snapshotFold / inputPrune / structuredTrim),
+// the hook logging the pristine body before the middleware rewrites it, the recall:false
+// off-switch, the operator CLI, and the MCP tools entry (index.mjs).
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+
+import {
+  hashText, labelFor, labelHash, recallToken, recallTokenForField, resolveRecallOptions,
+  collectRecallEntries, buildRecallMap, RECALL_TOKEN_RE, RECALL_LABEL_RE,
+} from "../squeeze.recall.js";
+import {
+  storeRoot, appendEntries, readRecord, listRecords, searchRecords, storeStats, evictRecords,
+} from "../squeeze.recall.store.js";
+import { onRequest as middlewareOnRequest } from "../squeeze.middleware.js";
+import { onRequest as hookOnRequest } from "../squeeze.hooks.js";
+import { SqueezeRecall } from "../index.mjs";
+
+const clone = (v) => JSON.parse(JSON.stringify(v));
+const BIG = (ch, n) => ch.repeat(n);
+
+// --- labels & hashing ---------------------------------------------------------
+
+test("hashText is deterministic and content-sensitive", () => {
+  assert.equal(hashText("hello"), hashText("hello"));
+  assert.notEqual(hashText("hello"), hashText("hellp"));
+  assert.match(hashText("hello"), /^[0-9a-f]{16}$/);
+});
+
+test("labelFor facets: document / command / errorcode / tool / text", () => {
+  assert.match(labelFor({ text: "x", tool: "Read", path: "/src/app.js" }), /^document:src\/app\.js#[0-9a-f]{16}$/);
+  assert.match(labelFor({ text: "x", tool: "Bash", command: "git status --porcelain" }), /^command:git#[0-9a-f]{16}$/);
+  assert.match(labelFor({ text: "x", tool: "Bash", error: "ENOENT: no such file" }), /^errorcode:ENOENT#[0-9a-f]{16}$/);
+  assert.match(labelFor({ text: "x", tool: "Bash" }), /^tool:Bash#[0-9a-f]{16}$/);
+  assert.match(labelFor({ text: "x" }), /^text#[0-9a-f]{16}$/);
+  // Same text + same facet collapse to one label; a different facet does not.
+  assert.equal(labelFor({ text: "x", tool: "Read", path: "/a.js" }), labelFor({ text: "x", tool: "Read", path: "/a.js" }));
+  assert.notEqual(labelFor({ text: "x", tool: "Read", path: "/a.js" }), labelFor({ text: "x", tool: "Read", path: "/b.js" }));
+  assert.equal(labelHash(labelFor({ text: "x", tool: "Read", path: "/a.js" })), hashText("x"));
+  assert.match(recallToken("tool:Bash#0123456789abcdef"), /^ \[recall: tool:Bash#0123456789abcdef\]$/);
+});
+
+test("resolveRecallOptions: false disables, bad values fall back to defaults", () => {
+  assert.equal(resolveRecallOptions(false).enabled, false);
+  assert.equal(resolveRecallOptions(true).enabled, true);
+  assert.equal(resolveRecallOptions(undefined).enabled, true);
+  assert.equal(resolveRecallOptions({ maxRecords: 3 }).maxRecords, 3);
+  assert.equal(resolveRecallOptions({ maxRecords: -1 }).maxRecords, 512);
+  assert.equal(resolveRecallOptions({ enabled: false }).enabled, false);
+});
+
+test("recallTokenForField: map hit wins, miss has no token without inline fallback", () => {
+  const obj = { content: "abc" };
+  const map = buildRecallMap([{ obj, key: "content", label: "tool:Bash#0123456789abcdef" }]);
+  assert.equal(recallTokenForField(map, obj, "content", "abc", { tool: "Bash" }),
+    " [recall: tool:Bash#0123456789abcdef]");
+  assert.equal(recallTokenForField(map, obj, "other", "abc", { tool: "Bash" }), null);
+  assert.equal(recallTokenForField(null, obj, "content", "abc", { tool: "Bash" }), null);
+  // Inline fallback (JSON-string args): tool-only label agrees with the hook's.
+  const token = recallTokenForField(null, obj, "content", "abc", { tool: "Bash", inlineFallback: true });
+  assert.match(token, /^ \[recall: tool:Bash#[0-9a-f]{16}\]$/);
+  assert.equal(token, recallToken(labelFor({ text: "abc", tool: "Bash" })));
+});
+
+// --- store --------------------------------------------------------------------
+
+function tmpStore(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "squeeze-recall-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function withHome(t, dir) {
+  const prev = process.env.MAGPIE_SQUEEZE_RECALL_HOME;
+  process.env.MAGPIE_SQUEEZE_RECALL_HOME = dir;
+  t.after(() => {
+    if (prev === undefined) delete process.env.MAGPIE_SQUEEZE_RECALL_HOME;
+    else process.env.MAGPIE_SQUEEZE_RECALL_HOME = prev;
+  });
+}
+
+test("store: append + read verbatim, including unicode", (t) => {
+  const dir = tmpStore(t);
+  const text = "line one\nλ = 0.5 — ünïcode ✓\n" + BIG("x", 300);
+  const label = labelFor({ text, tool: "Read", path: "/src/app.js" });
+  const r = appendEntries(dir, [{ label, text, tool: "Read", path: "/src/app.js" }], {});
+  assert.equal(r.appended, 1);
+  assert.equal(r.skipped, 0);
+  const rec = readRecord(dir, label);
+  assert.equal(rec.text, text);
+  assert.equal(rec.meta.label, label);
+  assert.equal(rec.meta.tool, "Read");
+  assert.equal(rec.meta.path, "/src/app.js");
+  assert.equal(rec.meta.chars, text.length);
+  // Bare hash also resolves.
+  assert.equal(readRecord(dir, labelHash(label)).text, text);
+});
+
+test("store: append-only — a second prune never rewrites earlier entries", (t) => {
+  const dir = tmpStore(t);
+  const text1 = "first original " + BIG("a", 300);
+  const text2 = "second original " + BIG("b", 300);
+  const l1 = labelFor({ text: text1, tool: "Read", path: "/a.js" });
+  const l2 = labelFor({ text: text2, tool: "Read", path: "/a.js" });
+  appendEntries(dir, [{ label: l1, text: text1, tool: "Read", path: "/a.js" }], {});
+  const before = fs.readFileSync(path.join(dir, labelHash(l1) + ".txt"), "utf8");
+  const r = appendEntries(dir, [
+    { label: l1, text: text1, tool: "Read", path: "/a.js" },
+    { label: l2, text: text2, tool: "Read", path: "/a.js" },
+  ], {});
+  assert.equal(r.appended, 1);
+  assert.equal(r.skipped, 1);
+  assert.equal(fs.readFileSync(path.join(dir, labelHash(l1) + ".txt"), "utf8"), before);
+  assert.equal(readRecord(dir, l1).text, text1);
+  assert.equal(readRecord(dir, l2).text, text2);
+});
+
+test("store: missing label fails cleanly", (t) => {
+  const dir = tmpStore(t);
+  assert.equal(readRecord(dir, "tool:Bash#0123456789abcdef"), null);
+  assert.equal(readRecord(dir, "not-a-label"), null);
+  assert.equal(readRecord(dir, ""), null);
+  assert.deepEqual(listRecords(dir), []);
+  assert.deepEqual(searchRecords(dir, "nothing"), []);
+  assert.deepEqual(storeStats(dir), { records: 0, bytes: 0, oldestAt: null, newestAt: null });
+});
+
+test("store: bounds are enforced (maxRecords, maxStoreBytes, retention)", (t) => {
+  const dir = tmpStore(t);
+  const mk = (i) => ({ label: labelFor({ text: "record " + i + " " + BIG("z", 200), tool: "Bash" }), text: "record " + i + " " + BIG("z", 200), tool: "Bash" });
+  // maxRecords: oldest evicted first.
+  appendEntries(dir, [mk(1), mk(2), mk(3)], { maxRecords: 2 });
+  assert.equal(storeStats(dir).records, 2);
+  assert.equal(readRecord(dir, mk(1).label), null);
+  assert.notEqual(readRecord(dir, mk(3).label), null);
+  // maxStoreBytes: a tiny cap keeps only the newest record(s).
+  const dir2 = tmpStore(t);
+  appendEntries(dir2, [mk(1), mk(2)], { maxStoreBytes: 300 });
+  assert.ok(storeStats(dir2).records <= 1);
+  // retention: a record older than the window is evicted on the next append.
+  const dir3 = tmpStore(t);
+  appendEntries(dir3, [mk(1)], { retentionDays: 7 });
+  const metaPath = path.join(dir3, labelHash(mk(1).label) + ".json");
+  const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+  meta.at = Date.now() - 8 * 24 * 60 * 60 * 1000;
+  fs.writeFileSync(metaPath, JSON.stringify(meta));
+  appendEntries(dir3, [mk(2)], { retentionDays: 7 });
+  assert.equal(readRecord(dir3, mk(1).label), null);
+  assert.notEqual(readRecord(dir3, mk(2).label), null);
+});
+
+test("store: same-millisecond burst keeps insertion order (monotonic at)", (t) => {
+  // Regression test for the flaky `bounds are enforced` failure: five records appended
+  // in one tight burst usually share a Date.now() millisecond, so the old code stamped
+  // them with equal `at` and eviction fell back to hash order, evicting rec3 instead
+  // of rec1. `at` must stay strictly ordered, newest first, even within one burst.
+  const dir = tmpStore(t);
+  const mk = (i) => ({ label: labelFor({ text: "burst " + i + " " + BIG("z", 200), tool: "Bash" }), text: "burst " + i + " " + BIG("z", 200), tool: "Bash" });
+  appendEntries(dir, [mk(1), mk(2), mk(3), mk(4), mk(5)], { maxRecords: 3 });
+  assert.equal(storeStats(dir).records, 3);
+  assert.equal(readRecord(dir, mk(1).label), null);
+  assert.equal(readRecord(dir, mk(2).label), null);
+  assert.notEqual(readRecord(dir, mk(5).label), null);
+  const ats = listRecords(dir, { limit: Number.MAX_SAFE_INTEGER }).map((m) => m.at);
+  assert.equal(ats.length, 3);
+  assert.ok(ats[0] > ats[1] && ats[1] > ats[2]);
+});
+
+test("store: search finds a keyword with context, misses cleanly", (t) => {
+  const dir = tmpStore(t);
+  const text = "alpha beta\na needle in this haystack\n" + BIG("q", 300);
+  const label = labelFor({ text, tool: "Bash" });
+  appendEntries(dir, [{ label, text, tool: "Bash" }], {});
+  const hits = searchRecords(dir, "NEEDLE");
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].label, label);
+  assert.match(hits[0].excerpt, /needle/);
+  assert.deepEqual(searchRecords(dir, "absent"), []);
+  assert.deepEqual(searchRecords(dir, "x"), []); // too short
+});
+
+test("store: list is newest-first and filters by session", (t) => {
+  const dir = tmpStore(t);
+  const a = { label: labelFor({ text: "aaa " + BIG("a", 200), tool: "Bash" }), text: "aaa " + BIG("a", 200), tool: "Bash" };
+  const b = { label: labelFor({ text: "bbb " + BIG("b", 200), tool: "Bash" }), text: "bbb " + BIG("b", 200), tool: "Bash" };
+  appendEntries(dir, [a], {}, "s1");
+  appendEntries(dir, [b], {}, "s2");
+  // Force distinct timestamps: two appends in the same millisecond have no defined order.
+  const setAt = (label, at) => {
+    const metaPath = path.join(dir, labelHash(label) + ".json");
+    const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+    meta.at = at;
+    fs.writeFileSync(metaPath, JSON.stringify(meta));
+  };
+  setAt(a.label, Date.now() - 1000);
+  setAt(b.label, Date.now());
+  const all = listRecords(dir);
+  assert.equal(all.length, 2);
+  assert.equal(all[0].label, b.label);
+  assert.deepEqual(listRecords(dir, { session: "s1" }).map((m) => m.label), [a.label]);
+});
+
+// --- enumerator -----------------------------------------------------------------
+
+function anthResultBody(resultText, callInput, callName = "Read") {
+  return {
+    messages: [
+      { role: "user", content: "go" },
+      { role: "assistant", content: [{ type: "tool_use", id: "a", name: callName, input: callInput }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "a", content: resultText }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "b", name: "Bash", input: { command: "echo hi" } }] },
+      { role: "user", content: "current" },
+    ],
+  };
+}
+
+// Two complete turns: the prunable result sits in the OLDER turn. historyPrune and
+// structuredTrim both protect the latest complete turn, so a one-turn body prunes nothing.
+function twoTurnBody(resultText, callInput, callName = "Read") {
+  return {
+    messages: [
+      { role: "user", content: "go" },
+      { role: "assistant", content: [{ type: "tool_use", id: "a", name: callName, input: callInput }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "a", content: resultText }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "b", name: "Bash", input: { command: "echo hi" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "b", content: "hi" }] },
+      { role: "assistant", content: "done" },
+      { role: "user", content: "current" },
+    ],
+  };
+}
+
+test("enumerator: result fields pair with their call for the facet", () => {
+  const text = BIG("r", 500);
+  const body = anthResultBody(text, { file_path: "/src/app.js" }, "Read");
+  const entries = collectRecallEntries(body, "anthropic", {});
+  const result = entries.find((e) => e.text === text);
+  assert.ok(result, "result field enumerated");
+  assert.equal(result.label, labelFor({ text, tool: "Read", path: "/src/app.js" }));
+  assert.equal(result.obj, body.messages[2].content[0]);
+  assert.equal(result.key, "content");
+  // The map resolves the same field by identity.
+  const map = buildRecallMap(entries);
+  assert.equal(map.get(body.messages[2].content[0]).get("content"), result.label);
+});
+
+test("enumerator: Bash results get a command facet; short and marked fields are skipped", () => {
+  const text = "git status output " + BIG("g", 500);
+  const body = anthResultBody(text, { command: "git status --porcelain" }, "Bash");
+  const entries = collectRecallEntries(body, "anthropic", {});
+  const result = entries.find((e) => e.text === text);
+  assert.ok(result);
+  assert.match(result.label, /^command:git#[0-9a-f]{16}$/);
+  // Short fields are not logged.
+  const short = collectRecallEntries(anthResultBody("tiny", { command: "echo" }, "Bash"), "anthropic", {});
+  assert.equal(short.filter((e) => e.text === "tiny").length, 0);
+  // Already-rewritten fields are not originals.
+  const marked = collectRecallEntries(
+    anthResultBody("[history pruned: 5000 chars from tool \"Read\"; success: null] " + BIG("m", 500),
+      { file_path: "/src/app.js" }, "Read"),
+    "anthropic", {});
+  assert.equal(marked.filter((e) => e.text.startsWith("[history pruned:")).length, 0);
+});
+
+test("enumerator: JSON-string args yield leaves with null identity (inline fallback)", () => {
+  const content = BIG("w", 1500);
+  const body = {
+    messages: [
+      { role: "user", content: "go" },
+      { role: "assistant", content: null, tool_calls: [{ id: "a", function: { name: "Write", arguments: JSON.stringify({ file_path: "/x.js", content }) } }] },
+      { role: "tool", tool_call_id: "a", content: "ok" },
+      { role: "assistant", content: null, tool_calls: [{ id: "b", function: { name: "Bash", arguments: JSON.stringify({ command: "echo hi" }) } }] },
+      { role: "tool", tool_call_id: "b", content: "hi" },
+    ],
+  };
+  const entries = collectRecallEntries(body, "chat", {});
+  const leaf = entries.find((e) => e.text === content);
+  assert.ok(leaf, "json-string arg leaf enumerated");
+  assert.equal(leaf.obj, null);
+  assert.equal(leaf.key, null);
+  assert.equal(leaf.label, labelFor({ text: content, tool: "Write" }));
+});
+
+// --- end-to-end: hook logs, middleware tokens, store recovers --------------------
+
+function tokenLabelsIn(body) {
+  const out = [];
+  const walk = (v) => {
+    if (typeof v === "string") {
+      const m = RECALL_TOKEN_RE.exec(v);
+      if (m) out.push(m[1]);
+    } else if (Array.isArray(v)) v.forEach(walk);
+    else if (v && typeof v === "object") Object.values(v).forEach(walk);
+  };
+  walk(body);
+  return out;
+}
+
+async function logAndRewrite(t, body, options) {
+  const dir = tmpStore(t);
+  withHome(t, dir);
+  await hookOnRequest(clone(body), { protocol: "anthropic", options: { recall: true } });
+  const live = clone(body);
+  middlewareOnRequest(live, { protocol: "anthropic", options });
+  return { dir, live };
+}
+
+test("e2e: historyPrune marker carries a recall token that recovers the original", async (t) => {
+  const original = "file content\n" + BIG("f", 5000);
+  const body = twoTurnBody(original, { file_path: "/src/app.js" }, "Read");
+  const { dir, live } = await logAndRewrite(t, body,
+    { historyPrune: { triggerBytes: 1024, targetBytes: 0, minFieldBytes: 256 }, historyTrim: false, toolDedupe: false });
+  const labels = tokenLabelsIn(live);
+  assert.equal(labels.length, 1);
+  assert.match(labels[0], RECALL_LABEL_RE);
+  assert.match(labels[0], /^document:src\/app\.js#/);
+  assert.equal(readRecord(dir, labels[0]).text, original);
+  // The stub itself says what was pruned.
+  const stub = live.messages[2].content[0].content;
+  assert.match(stub, /^\[history pruned: 5013 chars from tool "Read"; success: /);
+  assert.match(stub, / \[recall: document:src\/app\.js#[0-9a-f]{16}\]$/);
+});
+
+test("e2e: historyTrim cut carries a recall token that recovers the original", async (t) => {
+  const original = "tool output\n" + BIG("t", 5000);
+  const body = anthResultBody(original, { command: "npm test" }, "Bash");
+  const { dir, live } = await logAndRewrite(t, body,
+    { historyPrune: false, historyTrim: true, toolDedupe: false });
+  const labels = tokenLabelsIn(live);
+  assert.equal(labels.length, 1);
+  assert.match(labels[0], /^command:npm#/);
+  assert.equal(readRecord(dir, labels[0]).text, original);
+});
+
+test("e2e: snapshotFold marker carries a recall token that recovers the older snapshot", async (t) => {
+  const older = "old file\n" + BIG("o", 3000);
+  const newer = "new file\n" + BIG("n", 3000);
+  const body = {
+    messages: [
+      { role: "user", content: "go" },
+      { role: "assistant", content: [{ type: "tool_use", id: "a", name: "Read", input: { file_path: "/src/app.js" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "a", content: older }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "b", name: "Read", input: { file_path: "/src/app.js" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "b", content: newer }] },
+      { role: "assistant", content: "done" },
+      { role: "user", content: "current" },
+    ],
+  };
+  const { dir, live } = await logAndRewrite(t, body,
+    { historyPrune: true, historyTrim: false, toolDedupe: false });
+  const labels = tokenLabelsIn(live);
+  assert.equal(labels.length, 1);
+  const folded = live.messages[2].content[0].content;
+  assert.match(folded, /^\[stale snapshot: 3009 chars of "\/src\/app\.js" superseded by message 5 text 1\] \[recall: /);
+  assert.equal(readRecord(dir, labels[0]).text, older);
+  // The newer snapshot survives verbatim.
+  assert.match(JSON.stringify(live), /new file/);
+});
+
+test("e2e: inputPrune (supersedeWrites) marker carries a token that recovers the Write payload", async (t) => {
+  const payload = "file body\n" + BIG("w", 3000);
+  const full = "file body\n" + BIG("w", 3000);
+  const body = {
+    messages: [
+      { role: "assistant", content: [{ type: "tool_use", id: "w1", name: "Write", input: { file_path: "/src/app.js", content: payload } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "w1", content: "ok" }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "r1", name: "Read", input: { file_path: "/src/app.js" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "r1", content: full }] },
+      { role: "assistant", content: "done" },
+      { role: "user", content: "current" },
+    ],
+  };
+  const { dir, live } = await logAndRewrite(t, body,
+    { historyPrune: false, historyTrim: false, toolDedupe: false, inputPrune: true });
+  const labels = tokenLabelsIn(live);
+  assert.equal(labels.length, 1);
+  const prunedField = live.messages[0].content[0].input.content;
+  assert.match(prunedField, /^\[input pruned: 3010 chars of "Write" on "app\.js" superseded by message 3\] \[recall: /);
+  assert.equal(readRecord(dir, labels[0]).text, payload);
+});
+
+test("e2e: structuredTrim distillation carries a token that recovers the original", async (t) => {
+  const lines = [];
+  for (let i = 0; i < 40; i++) lines.push("ok " + i + " - test " + i);
+  for (let i = 0; i < 20; i++) lines.push("FAIL test " + i + "\n    at run (test.js:" + i + ":1)");
+  for (let i = 0; i < 40; i++) lines.push("ok " + (100 + i) + " - test " + (100 + i));
+  const log = lines.join("\n") + "\n" + BIG("x", 2000);
+  const body = twoTurnBody(log, { command: "npm test" }, "Bash");
+  const { dir, live } = await logAndRewrite(t, body,
+    { historyPrune: false, historyTrim: false, toolDedupe: false, structuredTrim: true });
+  const labels = tokenLabelsIn(live);
+  assert.equal(labels.length, 1);
+  assert.match(JSON.stringify(live), /\.\.\.\[structured trim:/);
+  assert.equal(readRecord(dir, labels[0]).text, log);
+});
+
+test("e2e: recall:false writes no tokens and logs nothing", async (t) => {
+  const dir = tmpStore(t);
+  withHome(t, dir);
+  const original = "file content\n" + BIG("f", 5000);
+  const body = twoTurnBody(original, { file_path: "/src/app.js" }, "Read");
+  await hookOnRequest(clone(body), { protocol: "anthropic", options: { recall: false } });
+  const live = clone(body);
+  middlewareOnRequest(live, { protocol: "anthropic",
+    options: { historyPrune: { triggerBytes: 1024, targetBytes: 0, minFieldBytes: 256 }, historyTrim: false, toolDedupe: false, recall: false } });
+  assert.deepEqual(tokenLabelsIn(live), []);
+  assert.match(JSON.stringify(live), /\[history pruned:/); // pruning itself still works
+  assert.equal(storeStats(dir).records, 0);
+});
+
+test("e2e: a second middleware pass over pruned output is byte-identical", async (t) => {
+  const original = "file content\n" + BIG("f", 5000);
+  const body = twoTurnBody(original, { file_path: "/src/app.js" }, "Read");
+  const { live } = await logAndRewrite(t, body,
+    { historyPrune: { triggerBytes: 1024, targetBytes: 0, minFieldBytes: 256 }, historyTrim: false, toolDedupe: false });
+  assert.match(JSON.stringify(live), /\[history pruned:/); // the first pass really pruned
+  const before = JSON.stringify(live);
+  const again = clone(live);
+  middlewareOnRequest(again, { protocol: "anthropic",
+    options: { historyPrune: { triggerBytes: 1024, targetBytes: 0, minFieldBytes: 256 }, historyTrim: false, toolDedupe: false } });
+  assert.equal(JSON.stringify(again), before);
+});
+
+// --- CLI -----------------------------------------------------------------------
+
+const CLI = path.resolve(import.meta.dirname, "..", "squeeze.recall.cli.js");
+
+test("cli: list / get / search / stats, missing label exits 4", (t) => {
+  const dir = tmpStore(t);
+  const env = { ...process.env, MAGPIE_SQUEEZE_RECALL_HOME: dir };
+  const text = "operator recall\n" + BIG("c", 300);
+  const label = labelFor({ text, tool: "Bash" });
+  appendEntries(dir, [{ label, text, tool: "Bash" }], {});
+  const run = (args) => spawnSync(process.execPath, [CLI, ...args], { env, encoding: "utf8" });
+  const list = run(["list"]);
+  assert.equal(list.status, 0);
+  assert.match(list.stdout, new RegExp(label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  const get = run(["get", label]);
+  assert.equal(get.status, 0);
+  assert.equal(get.stdout.trimEnd(), text);
+  const search = run(["search", "operator"]);
+  assert.equal(search.status, 0);
+  assert.match(search.stdout, /operator recall/);
+  const stats = run(["stats"]);
+  assert.equal(stats.status, 0);
+  assert.equal(JSON.parse(stats.stdout).records, 1);
+  const missing = run(["get", "tool:Bash#0123456789abcdef"]);
+  assert.equal(missing.status, 4);
+  assert.match(missing.stderr, /not found/);
+  const usage = run([]);
+  assert.equal(usage.status, 2);
+});
+
+// --- MCP tools entry ------------------------------------------------------------
+
+test("tools: recall_history / list_labels / search_history against a seeded log", async (t) => {
+  const dir = tmpStore(t);
+  withHome(t, dir);
+  const text = "seeded original\n" + BIG("s", 300);
+  const label = labelFor({ text, tool: "Read", path: "/seed.js" });
+  appendEntries(dir, [{ label, text, tool: "Read", path: "/seed.js" }], {}, "sess-1");
+  const plugin = await SqueezeRecall(null, {});
+  assert.ok(plugin.tool.recall_history);
+  assert.ok(plugin.tool.list_labels);
+  assert.ok(plugin.tool.search_history);
+  const recalled = await plugin.tool.recall_history.execute({ labels: [label] });
+  assert.equal(recalled.found.length, 1);
+  assert.equal(recalled.found[0].text, text);
+  assert.deepEqual(recalled.missing, []);
+  const missed = await plugin.tool.recall_history.execute({ labels: ["tool:Bash#0123456789abcdef"] });
+  assert.equal(missed.found.length, 0);
+  assert.deepEqual(missed.missing, ["tool:Bash#0123456789abcdef"]);
+  const listed = await plugin.tool.list_labels.execute({ limit: 10 });
+  assert.equal(listed.labels.length, 1);
+  assert.equal(listed.labels[0].label, label);
+  assert.equal(listed.stats.records, 1);
+  const searched = await plugin.tool.search_history.execute({ keyword: "seeded" });
+  assert.equal(searched.matches.length, 1);
+  assert.equal(searched.matches[0].label, label);
+  const bad = await plugin.tool.search_history.execute({ keyword: "x" });
+  assert.equal(bad.error, "keyword must be 2-200 characters");
+});

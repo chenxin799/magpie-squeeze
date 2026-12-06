@@ -35,8 +35,8 @@ test.before(async () => {
 
 const clone = (v) => JSON.parse(JSON.stringify(v));
 const wire = (v) => JSON.stringify(v);
-const MARK_SUP = /^\[input pruned: \d+ chars of "[^"]*" on "[^"]*" superseded by message \d+\]$/;
-const MARK_ERR = /^\[input pruned: \d+ chars of failed "[^"]*" purged after \d+ turns\]$/;
+const MARK_SUP = /^\[input pruned: \d+ chars of "[^"]*" on "[^"]*" superseded by message \d+\]( \[recall: [^\]]+\])?$/;
+const MARK_ERR = /^\[input pruned: \d+ chars of failed "[^"]*" purged after \d+ turns\]( \[recall: [^\]]+\])?$/;
 
 // A big payload (~3 KB) so a marker is always much shorter and JSON wire strictly shrinks.
 const HUGE = "x".repeat(3000);
@@ -76,7 +76,7 @@ function supersedeAnthropic(readInput, opts = {}) {
 
 // ---------------------------------------------------------------------------
 // 1. supersedeWrites
-// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------     
 
 test("supersedeWrites: a Write input superseded by a later successful full Read is pruned", () => {
   const body = supersedeAnthropic({ file_path: "/a.js" });
@@ -120,6 +120,24 @@ test("supersedeWrites: a failed Read does NOT supersede; a Read of a different p
   assert.equal(pruneToolInputs(otherPath, "anthropic", {}, null), 0, "different path does not supersede");
 });
 
+test("supersedeWrites: a Read returning a plain-text error does NOT supersede", () => {
+  // No is_error flag, no JSON envelope — just prose. Before the fix the Read counted as
+  // successful evidence and the older Write payload was deleted.
+  const enoent = supersedeAnthropic({ file_path: "/a.js" },
+    { readResult: "Error: ENOENT: no such file or directory, open '/a.js'" });
+  assert.equal(pruneToolInputs(enoent, "anthropic", {}, null), 0, "prose ENOENT is not superseding evidence");
+  assert.equal(enoent.messages[1].content[0].input.content, HUGE);
+
+  const fatal = supersedeAnthropic({ file_path: "/a.js" },
+    { readResult: "fatal: not a git repository (or any of the parent directories): .git" });
+  assert.equal(pruneToolInputs(fatal, "anthropic", {}, null), 0, "prose git fatal is not superseding evidence");
+  assert.equal(fatal.messages[1].content[0].input.content, HUGE);
+
+  // Control: the same shape with a genuine successful Read still prunes.
+  const ok = supersedeAnthropic({ file_path: "/a.js" });
+  assert.equal(pruneToolInputs(ok, "anthropic", {}, null), 1, "genuine success still supersedes");
+});
+
 test("supersedeWrites: the superseding Read evidence row is pinned from historyPrune", () => {
   const body = supersedeAnthropic({ file_path: "/a.js" }, { readResult: BIG });
   const guard = preparePrune(body, "anthropic", { triggerBytes: 1024, targetBytes: 0, minFieldBytes: 256 });
@@ -157,6 +175,52 @@ test("supersedeWrites: idempotent — a second pass changes nothing", () => {
   const after = wire(body);
   assert.equal(pruneToolInputs(body, "anthropic", {}, null), 0, "already-pruned marker is inert");
   assert.equal(wire(body), after);
+});
+
+test("supersedeWrites: a MultiEdit array payload (edits) is pruned, not crashed on", () => {
+  // Regression: squeeze.inputs.js used the undefined `jsonLen(v)` for array fields, so any
+  // prunable call with an array-valued field >= minBytes (MultiEdit `edits`, NotebookEdit
+  // cell arrays) threw ReferenceError out of pruneToolInputs.
+  const edits = [
+    { old_string: "a".repeat(1500), new_string: "b".repeat(1500) },
+    { old_string: "c".repeat(1500), new_string: "d".repeat(1500) },
+  ];
+  const body = anthropic([
+    { calls: [{ id: "m0", name: "MultiEdit", input: { file_path: "/a.js", edits } }],
+      results: [{ id: "m0", content: "ok" }] },
+    { calls: [{ id: "r1", name: "Read", input: { file_path: "/a.js" } }],
+      results: [{ id: "r1", content: "FULL " + HUGE }] },
+    { calls: [{ id: "b2", name: "bash", input: { command: "echo hi" } }],
+      results: [{ id: "b2", content: "hi" }] },
+  ]);
+  const n = pruneToolInputs(body, "anthropic", {}, null);
+  assert.equal(n, 1, "the edits array counts as one pruned field");
+  const input = body.messages[1].content[0].input;
+  assert.ok(Array.isArray(input.edits) && input.edits.length === 1, "array replaced by a 1-element marker array");
+  assert.match(input.edits[0], MARK_SUP);
+  assert.equal(input.file_path, "/a.js", "path key preserved");
+});
+
+test("supersedeWrites: string and array fields in one call are pruned together (no half-pruned state)", () => {
+  // The string field sorts before the array field in the same input object: before the
+  // atomicity fix the string was already replaced in place when the array branch threw,
+  // leaving the call half-pruned. Replacements are now computed first, then committed.
+  const body = anthropic([
+    { calls: [{ id: "m0", name: "MultiEdit", input: { file_path: "/a.js", content: HUGE,
+      edits: [{ old_string: "a".repeat(1500), new_string: "b".repeat(1500) }] } }],
+      results: [{ id: "m0", content: "ok" }] },
+    { calls: [{ id: "r1", name: "Read", input: { file_path: "/a.js" } }],
+      results: [{ id: "r1", content: "FULL " + HUGE }] },
+    { calls: [{ id: "b2", name: "bash", input: { command: "echo hi" } }],
+      results: [{ id: "b2", content: "hi" }] },
+  ]);
+  const n = pruneToolInputs(body, "anthropic", {}, null);
+  assert.equal(n, 2, "both the string and the array field are pruned");
+  const input = body.messages[1].content[0].input;
+  assert.match(input.content, MARK_SUP);
+  assert.ok(Array.isArray(input.edits) && input.edits.length === 1);
+  assert.match(input.edits[0], MARK_SUP);
+  assert.deepEqual(Object.keys(input).sort(), ["content", "edits", "file_path"], "identity keys intact");
 });
 
 // ---------------------------------------------------------------------------
@@ -223,6 +287,36 @@ test("purgeErrors: a Bash (non-write) failure with a big input is also purged", 
   ]);
   assert.equal(pruneToolInputs(body, "anthropic", {}, null), 1);
   assert.match(body.messages[1].content[0].input.command, MARK_ERR);
+});
+
+test("purgeErrors: a Bash failure reported as plain text (no is_error flag) purges the failed call's input", () => {
+  const body = anthropic([
+    { calls: [{ id: "b0", name: "Bash", input: { command: HUGE } }],
+      results: [{ id: "b0", content: "fatal: not a git repository (or any of the parent directories): .git" }] },
+    { calls: [{ id: "t1", name: "bash", input: {} }], results: [{ id: "t1", content: "ok" }] },
+    { calls: [{ id: "t2", name: "bash", input: {} }], results: [{ id: "t2", content: "ok" }] },
+    { calls: [{ id: "t3", name: "bash", input: {} }], results: [{ id: "t3", content: "ok" }] },
+    { calls: [{ id: "t4", name: "bash", input: {} }], results: [{ id: "t4", content: "ok" }] },
+  ]);
+  assert.equal(pruneToolInputs(body, "anthropic", {}, null), 1, "prose fatal counts as a failed call");
+  assert.match(body.messages[1].content[0].input.command, MARK_ERR);
+  assert.equal(body.messages[2].content[0].content,
+    "fatal: not a git repository (or any of the parent directories): .git", "error result verbatim");
+});
+
+test("purgeErrors: prose merely mentioning 'error' in passing is not a failure", () => {
+  // Only the first line is inspected: a successful result whose later lines mention the
+  // word "error" must not be misread as a failure.
+  const body = anthropic([
+    { calls: [{ id: "b0", name: "Bash", input: { command: HUGE } }],
+      results: [{ id: "b0", content: "all checks passed\n(the log mentions the word error in passing, twice: error error)" }] },
+    { calls: [{ id: "t1", name: "bash", input: {} }], results: [{ id: "t1", content: "ok" }] },
+    { calls: [{ id: "t2", name: "bash", input: {} }], results: [{ id: "t2", content: "ok" }] },
+    { calls: [{ id: "t3", name: "bash", input: {} }], results: [{ id: "t3", content: "ok" }] },
+    { calls: [{ id: "t4", name: "bash", input: {} }], results: [{ id: "t4", content: "ok" }] },
+  ]);
+  assert.equal(pruneToolInputs(body, "anthropic", {}, null), 0, "passing mention is not a failure");
+  assert.equal(body.messages[1].content[0].input.command, HUGE);
 });
 
 // ---------------------------------------------------------------------------
@@ -378,32 +472,32 @@ test("safety: explicit cache_control protects whole request (top-level) and pref
   const top = supersedeAnthropic({ file_path: "/a.js" });
   top.cache_control = { type: "ephemeral" };
   const topBefore = wire(top);
-  onRequest(top, { protocol: "anthropic", options: { historyPrune: { triggerBytes: 1024 } } });
+  onRequest(top, { protocol: "anthropic", options: { historyTrim: false, historyPrune: { triggerBytes: 1024 } } });
   assert.equal(wire(top), topBefore, "top-level cache_control => whole request skipped");
 
   const prefix = supersedeAnthropic({ file_path: "/a.js" });
   prefix.messages[1].cache_control = { type: "ephemeral" };
   const prefixBefore = wire(prefix);
-  onRequest(prefix, { protocol: "anthropic", options: { historyPrune: { triggerBytes: 1024 } } });
+  onRequest(prefix, { protocol: "anthropic", options: { historyTrim: false, historyPrune: { triggerBytes: 1024 } } });
   assert.equal(prefix.messages[1].content[0].input.content, HUGE, "message[1] breakpoint protects rows 0..1");
   assert.equal(wire(prefix), prefixBefore, "rows <= protectedThroughRow stay byte-identical");
 
   const earlier = supersedeAnthropic({ file_path: "/a.js" });
   earlier.messages[0].cache_control = { type: "ephemeral" };
-  onRequest(earlier, { protocol: "anthropic", options: { historyPrune: { triggerBytes: 1024 } } });
+  onRequest(earlier, { protocol: "anthropic", options: { historyTrim: false, historyPrune: { triggerBytes: 1024 } } });
   assert.match(earlier.messages[1].content[0].input.content, MARK_SUP,
     "message[0] breakpoint still allows later row 1 to prune");
 });
 
 test("integration: onRequest prunes inputs by default and logs inputPrune", () => {
   const body = supersedeAnthropic({ file_path: "/a.js" });
-  onRequest(body, { protocol: "anthropic", options: { historyPrune: { triggerBytes: 100000 } } });
+  onRequest(body, { protocol: "anthropic", options: { historyTrim: false, historyPrune: { triggerBytes: 100000 } } });
   assert.match(body.messages[1].content[0].input.content, MARK_SUP, "input pruned through middleware");
 
   // inputPrune:false through the middleware leaves it byte-identical.
   const off = supersedeAnthropic({ file_path: "/a.js" });
   const snap = wire(off);
-  onRequest(off, { protocol: "anthropic", options: { inputPrune: false, historyPrune: { triggerBytes: 100000 } } });
+  onRequest(off, { protocol: "anthropic", options: { historyTrim: false, inputPrune: false, historyPrune: { triggerBytes: 100000 } } });
   assert.equal(wire(off), snap);
 });
 

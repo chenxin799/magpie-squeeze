@@ -2,13 +2,17 @@
 //
 // Run: node --test test/safe-defaults.test.cjs
 //
-// Contract under test (0.4.0 default-on):
+// Contract under test (0.4.0 default-on, plus the historyTrim trial default-on):
 //   - The empty {} option set and the manifest defaults both DEDUPE the current turn's tool text
 //     (toolDedupe default true, mode content-chunks) and may PRUNE old successful tool results
 //     (historyPrune default true). Neither ever makes the request grow.
-//   - Explicit `{ toolDedupe:false, historyPrune:false }` is the byte-for-byte 0.3.1 passthrough in
-//     all four protocols. F-only-off (`toolDedupe:false`), C-only-off (`historyPrune:false`) and
-//     all-off combinations each behave independently.
+//   - History tool results over 2000 chars are TRUNCATED by default (historyTrim default true,
+//     trial): the history prefix changes, so the next turn's prompt-prefix cache usually misses
+//     from the rewritten point onward, and an exact duplicate of a trimmed history can only
+//     dedupe via a leading/trailing delta, not an exact "identical to" collapse.
+//   - Explicit `{ toolDedupe:false, historyPrune:false, historyTrim:false }` is the byte-for-byte
+//     0.3.1 passthrough in all four protocols. F-only-off (`toolDedupe:false`), C-only-off
+//     (`historyPrune:false`) and all-off combinations each behave independently.
 //   - Lossy truncation (`truncateToolText`) stays an independent opt-in; default dedupe never truncates.
 //   - Anthropic cacheControl injection still happens only for an explicit "auto"; client breakpoints
 //     are never moved or added otherwise.
@@ -23,12 +27,18 @@ const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 
 const MW = path.resolve(__dirname, "..", "squeeze.middleware.js");
-let onRequest;
+const PRESETS = path.resolve(__dirname, "..", "squeeze.presets.js");
+const REPLAY = path.resolve(__dirname, "..", "scripts", "replay.mjs");
+const FIXTURE = path.join(__dirname, "fixtures", "sanitized-session.json");
+let onRequest, applyPreset, resolvePresetName, runReplay;
 // Load the manifest at module scope: the protocol loops below build their option sets eagerly.
-const manifest = require("../package.json").magpie.options;
+const pkg = require("../package.json");
+const manifest = pkg.magpie.options;
 
 test.before(async () => {
   ({ onRequest } = await import(pathToFileURL(MW).href));
+  ({ applyPreset, resolvePresetName } = await import(pathToFileURL(PRESETS).href));
+  ({ runReplay } = await import(pathToFileURL(REPLAY).href));
 });
 
 const clone = (v) => JSON.parse(JSON.stringify(v));
@@ -98,13 +108,20 @@ test("manifest declares the 0.4.0 default-on truthfully and keeps real risks off
   assert.equal(manifest.historyPrune, true, "historyPrune default-on");
   assert.equal(manifest.truncateToolText, false, "lossy truncation stays off");
   assert.equal(manifest.cacheControl, "off", "cache breakpoints not injected by default");
-  assert.equal(manifest.historyTrim, false, "explicit history rewrite still off");
+  assert.equal(manifest.historyTrim, true, "history rewrite on by default (trial: caps growth from new content)");
+  assert.equal(manifest.recall, true, "recall default-on (pruned originals logged, stubs carry labels)");
   assert.equal(manifest.historyImageKeepTurns, 0, "history image omission stays off");
   assert.equal(manifest.imageDedupe, true, "image duplicate omission stays on");
   // The 0.3.0 manifest keys that used to imply rewriting must not come back as quiet defaults.
   assert.equal("toolDelta" in manifest, false, "no legacy toolDelta default");
   // The declared option surface must include the mode so the default is a real, exposed option.
   assert.ok("toolDedupeMode" in manifest, "toolDedupeMode present in manifest option surface");
+});
+
+test("manifest declares the 0.5.0 version and the preset default truthfully", () => {
+  assert.equal(pkg.version, "0.5.0", "package version is 0.5.0 (code was 0.5.0 content since the audit)");
+  assert.equal(manifest.preset, "default", "preset defaults to the tuned configuration");
+  assert.equal(manifest.historyTrim, true, "tuned default keeps historyTrim on (safe preset turns it off)");
 });
 
 // Current-turn tool text for a protocol (the field the dedupe/truncate rewrite targets).
@@ -125,7 +142,10 @@ for (const [label, options] of defaultLikeSets()) {
       const before = byteLen(body);
       onRequest(body, { protocol, options: clone(options) });
       const out = currentOut(body, protocol);
-      assert.match(out, /identical to message \d+ text \d+/, `${protocol}: default dedupe collapses the duplicate (${label})`);
+      // With historyTrim default-on the history copy is first cut to 2000 chars, so the current
+      // duplicate can no longer match it exactly: dedupe fires as a leading/trailing delta against
+      // the trimmed head instead of an exact "identical to" collapse. Either marker is a dedupe.
+      assert.match(out, /(?:identical to message \d+ text \d+|\[(?:leading|trailing) \d+ chars repeated from message \d+ text \d+, omitted)/, `${protocol}: default dedupe collapses the duplicate (${label})`);
       assert.ok(byteLen(body) <= before, `${protocol}: default dedupe must not grow the request (${label})`);
       // IDs stay paired.
       const rows = protocol === "responses" ? body.input : protocol === "gemini" ? body.contents : body.messages;
@@ -148,12 +168,13 @@ for (const [label, options] of defaultLikeSets()) {
   });
 }
 
-// Explicit-off = the byte-for-byte 0.3.1 passthrough (the rollback path).
-test("explicit toolDedupe:false + historyPrune:false is byte-identical in all four protocols", () => {
+// Explicit-off = the byte-for-byte 0.3.1 passthrough (the rollback path). All three default-on
+// rewrites must be off: toolDedupe, historyPrune, and historyTrim.
+test("explicit toolDedupe:false + historyPrune:false + historyTrim:false is byte-identical in all four protocols", () => {
   for (const protocol of PROTOCOLS) {
     const body = fixture(protocol, BIG, BIG);
     const before = JSON.stringify(body);
-    onRequest(body, { protocol, options: { toolDedupe: false, historyPrune: false } });
+    onRequest(body, { protocol, options: { toolDedupe: false, historyPrune: false, historyTrim: false } });
     assert.equal(JSON.stringify(body), before, `${protocol}: full off must be byte-identical`);
   }
 });
@@ -163,11 +184,12 @@ test("capability matrix: F-only-off / C-only-off / all-off toggle independently"
   // A fixture with both an eligible history tool result AND a duplicated current turn.
   for (const protocol of PROTOCOLS) {
     // C-only-off (prune off, dedupe on): current duplicate collapses, history untouched.
+    // historyTrim is isolated out here: it is default-on and would rewrite the history on its own.
     {
       const body = fixture(protocol, BIG, BIG);
       const histBefore = JSON.stringify(
         (protocol === "responses" ? body.input : protocol === "gemini" ? body.contents : body.messages).slice(0, -1));
-      onRequest(body, { protocol, options: { toolDedupe: true, historyPrune: false } });
+      onRequest(body, { protocol, options: { toolDedupe: true, historyPrune: false, historyTrim: false } });
       assert.match(currentOut(body, protocol), /identical to message \d+ text \d+/, `${protocol}: dedupe fires when prune off`);
       assert.equal(JSON.stringify(
         (protocol === "responses" ? body.input : protocol === "gemini" ? body.contents : body.messages).slice(0, -1)),
@@ -248,7 +270,7 @@ test("IDs, signed blocks and encrypted content survive the default and the opt-i
     const idSnapshot = protocol === "anthropic"
       ? body.messages[2].content.map((b) => b.tool_use_id)
       : protocol === "chat" ? body.messages[4].tool_call_id : null;
-    for (const options of [{}, { toolDedupe: true }, { truncateToolText: true }]) {
+    for (const options of [{ historyTrim: false }, { toolDedupe: true }, { truncateToolText: true }]) {
       const work = clone(body);
       const before = JSON.stringify(work);
       onRequest(work, { protocol, options: { ...options, cacheControl: "off" } });
@@ -268,8 +290,8 @@ test("IDs, signed blocks and encrypted content survive the default and the opt-i
         assert.equal(work.contents[1].parts[0].thoughtSignature, "SIG-G");
       }
       // The signed parts above are the only guarantee; the large unsigned field may change only when
-      // an opt-in was passed (and never under the empty option set).
-      if (Object.keys(options).length === 0) assert.equal(JSON.stringify(work), before, `${protocol}: default no-op`);
+      // an opt-in was passed (and never when all rewriting is off via historyTrim:false).
+      if (options.historyTrim === false) assert.equal(JSON.stringify(work), before, `${protocol}: all-off no-op`);
       assert.ok(focus(work));
     }
   }
@@ -416,6 +438,8 @@ test("default: duplicate images are omitted; tool text follows the new default-o
   ] });
 
   // Default (manifest): duplicate image omitted AND the duplicate tool text is deduped.
+  // The history copy is first trimmed to 2000 chars, so the current duplicate collapses via a
+  // leading/trailing delta against the trimmed head rather than an exact "identical to" marker.
   {
     const body = mk();
     onRequest(body, { protocol: "anthropic", options: clone(manifest) });
@@ -423,7 +447,7 @@ test("default: duplicate images are omitted; tool text follows the new default-o
     assert.equal(blocks[1].type, "image", "first copy retained");
     assert.equal(blocks[2].type, "text");
     assert.match(blocks[2].text, /duplicate image omitted/);
-    assert.match(blocks[0].content, /identical to message \d+ text \d+/, "default dedupe collapses the duplicate tool result");
+    assert.match(blocks[0].content, /(?:identical to message \d+ text \d+|\[(?:leading|trailing) \d+ chars repeated from message \d+ text \d+, omitted)/, "default dedupe collapses the duplicate tool result");
     assert.equal(body.tools, undefined, "no tools added");
     assert.equal(JSON.stringify(body).includes("cache_control"), false, "cacheControl still off by default");
   }
@@ -464,4 +488,124 @@ test("legacy 0.3.0 keys do not re-enable rewriting; explicit off fully disables 
       : last.parts[0].functionResponse.response.output;
     assert.equal(out, BIG, `${protocol}: inert legacy keys + explicit off must not truncate or dedupe`);
   }
+});
+
+// ---------------------------------------------------------------------------
+// Presets (0.5.0): `preset: "safe"` fills its values underneath explicit user options.
+// ---------------------------------------------------------------------------
+
+test("applyPreset: safe fills defaults, explicit options win, unknown presets are ignored", () => {
+  // No preset (or an unknown one) returns the input unchanged — same reference, no copy.
+  const plain = { toolDedupe: true };
+  assert.equal(applyPreset(plain), plain, "no preset returns the input unchanged");
+  const typo = { preset: "typo", toolDedupe: true };
+  assert.equal(applyPreset(typo), typo, "an unknown preset name is ignored, not applied");
+  assert.equal(applyPreset({ preset: "default" }).preset, "default", "preset default is a no-op");
+  assert.deepEqual(applyPreset(null), {}, "non-object input resolves to empty options");
+  assert.equal(resolvePresetName({}), "default");
+  assert.equal(resolvePresetName({ preset: "safe" }), "safe");
+  assert.equal(resolvePresetName({ preset: "typo" }), "default");
+  assert.equal(resolvePresetName(null), "default");
+
+  // Safe fills its values.
+  const safe = applyPreset({ preset: "safe" });
+  assert.equal(safe.historyTrim, false, "safe turns historyTrim off");
+  assert.deepEqual(safe.historyPrune, { pinMode: "strict" }, "safe keeps prune on with strict pinning");
+  assert.equal(safe.recall, true, "safe keeps recall on so pruning stays reversible");
+  assert.equal(safe.summarize, false, "safe keeps summarization off");
+  assert.equal(safe.truncateToolText, false, "safe keeps lossy truncation off");
+  assert.equal(safe.structuredTrim, false, "safe keeps structured distillation off");
+  assert.equal(safe.preset, "safe", "the preset key itself survives resolution");
+
+  // Explicit user options win, in every shape.
+  assert.equal(applyPreset({ preset: "safe", historyTrim: true }).historyTrim, true,
+    "explicit historyTrim:true re-enables trimming under safe");
+  assert.equal(applyPreset({ preset: "safe", historyPrune: false }).historyPrune, false,
+    "explicit historyPrune:false stays off under safe");
+  assert.deepEqual(applyPreset({ preset: "safe", historyPrune: { pinMode: "loose" } }).historyPrune,
+    { pinMode: "loose" }, "explicit pinMode wins over the preset object");
+  assert.deepEqual(applyPreset({ preset: "safe", historyPrune: { triggerBytes: 50000 } }).historyPrune,
+    { pinMode: "strict", triggerBytes: 50000 }, "object values merge shallowly, user sub-keys winning");
+  assert.equal(applyPreset({ preset: "safe", recall: false }).recall, false,
+    "explicit recall:false stays off (user accepts irreversibility)");
+  assert.deepEqual(applyPreset({ preset: "safe", summarize: { enabled: true } }).summarize,
+    { enabled: true }, "an explicit summarizer object replaces the preset off");
+  // "On with defaults" keeps the preset's sub-options: a bare `true` must not silently drop them.
+  assert.deepEqual(applyPreset({ preset: "safe", historyPrune: true }).historyPrune,
+    { pinMode: "strict" }, "historyPrune:true under safe still pins strictly");
+
+  // The input is never mutated, and the preset overlay itself is frozen.
+  const input = { preset: "safe", historyPrune: { triggerBytes: 50000 } };
+  const before = JSON.stringify(input);
+  applyPreset(input);
+  assert.equal(JSON.stringify(input), before, "applyPreset must not mutate its input");
+});
+
+// History tool result for a protocol (the field historyTrim rewrites, historyPrune may prune).
+function historyOut(body, protocol) {
+  const rows = protocol === "responses" ? body.input : protocol === "gemini" ? body.contents : body.messages;
+  const hist = rows[2];
+  return protocol === "anthropic" ? hist.content[0].content
+    : protocol === "chat" ? hist.content
+    : protocol === "responses" ? hist.output
+    : hist.parts[0].functionResponse.response.output;
+}
+
+test("preset safe: history stays whole, explicit historyTrim:true re-enables trimming", () => {
+  for (const protocol of PROTOCOLS) {
+    // Tuned default: the 60k+ history field is head-cut to 2000 chars.
+    {
+      const body = fixture(protocol, BIG, BIG);
+      onRequest(body, { protocol, options: {} });
+      const out = historyOut(body, protocol);
+      assert.ok(out.length < 5000, `${protocol}: tuned default trims history`);
+      assert.match(out, /truncated/, `${protocol}: tuned default leaves the truncation marker`);
+    }
+    // Safe: the same history field stays verbatim (historyTrim off; the 120k tool text is
+    // below the 200k prune trigger, so nothing else touches it either).
+    {
+      const body = fixture(protocol, BIG, BIG);
+      onRequest(body, { protocol, options: { preset: "safe" } });
+      assert.equal(historyOut(body, protocol), BIG, `${protocol}: safe leaves history whole`);
+    }
+    // Explicit historyTrim:true under safe re-enables trimming (explicit wins).
+    {
+      const body = fixture(protocol, BIG, BIG);
+      onRequest(body, { protocol, options: { preset: "safe", historyTrim: true } });
+      const out = historyOut(body, protocol);
+      assert.ok(out.length < 5000, `${protocol}: explicit historyTrim:true trims under safe`);
+    }
+    // A typo preset behaves exactly as the tuned default.
+    {
+      const body = fixture(protocol, BIG, BIG);
+      onRequest(body, { protocol, options: { preset: "typo" } });
+      const out = historyOut(body, protocol);
+      assert.ok(out.length < 5000, `${protocol}: unknown preset is ignored, tuned default applies`);
+    }
+  }
+});
+
+test("replay: safe preset saves less but reuses the prefix more than the tuned default", async () => {
+  const tuned = await runReplay(FIXTURE, {});
+  assert.equal(tuned.aggregate.savingsPct, 82.18,
+    "tuned default replay with arrival slimming on and the fold-superseder weak pin " +
+    "(was 67.7 before the freeze: the superseder no longer comes back whole on turns 4-8)");
+  assert.equal(tuned.aggregate.prefixReusedTurns, 2,
+    "tuned default reuses 2 of 7 prefixes (was 1: the slimmed re-read that becomes a " +
+    "snapshotFold superseder is weak-pinned to its arrival placeholder — see prefix-freeze.test.mjs)");
+  assert.equal(tuned.aggregate.crashes, 0);
+  const safe = await runReplay(FIXTURE, { preset: "safe" });
+  assert.equal(safe.aggregate.savingsPct, 33.66, "safe preset replay");
+  assert.equal(safe.aggregate.prefixReusedTurns, 3, "safe reuses one more prefix than tuned");
+  assert.equal(safe.aggregate.crashes, 0);
+  assert.ok(safe.aggregate.savingsPct < tuned.aggregate.savingsPct, "safe saves less than tuned");
+  assert.ok(safe.aggregate.prefixReusedTurns >= tuned.aggregate.prefixReusedTurns,
+    "safe reuses at least as many prefixes as tuned");
+});
+
+test("replay: explicit historyTrim:true under safe re-enables trimming", async () => {
+  const r = await runReplay(FIXTURE, { preset: "safe", historyTrim: true });
+  assert.equal(r.aggregate.savingsPct, 42.22, "safe + explicit historyTrim:true (strict pinning)");
+  assert.equal(r.aggregate.prefixReusedTurns, 2);
+  assert.equal(r.aggregate.crashes, 0);
 });

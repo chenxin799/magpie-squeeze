@@ -54,9 +54,14 @@ function anthWithTool(histText, curText, extra = {}) {
 
 // Last user message is the only thing a middleware pass may rewrite.
 function run(body, protocol, options) {
+  // historyTrim is isolated out here: this file locks down the other passes, and trim (default-on)
+  // rewrites history rows that these tests assert stay byte-identical. A test that wants trim
+  // passes it explicitly and wins over this default. Default-trim behaviour is covered in
+  // safe-defaults and by scripts/replay.mjs.
+  const opts = { historyTrim: false, ...(options || {}) };
   const rows = protocol === "responses" ? body.input : protocol === "gemini" ? body.contents : body.messages;
   const historyBefore = rows.length > 1 ? JSON.stringify(rows.slice(0, -1)) : "";
-  onRequest(body, { protocol, options });
+  onRequest(body, { protocol, options: opts });
   const historyAfter = rows.length > 1 ? JSON.stringify(rows.slice(0, -1)) : "";
   return {
     rows,
@@ -241,6 +246,8 @@ test("smart trim uses the diagnostic form when it does help", () => {
 // ---------------------------------------------------------------------------
 
 test("earlier messages are byte-for-byte unchanged by any pass", () => {
+  // historyTrim is isolated out by the run() helper: it is default-on and rewrites earlier
+  // messages by design, so this test locks down the other passes only.
   const hist = Array.from({ length: 200 }, (_, i) => `row ${i} ${"x".repeat(30)}`).join("\n");
   const body = anthWithTool(hist, hist);
   const snap = JSON.stringify(body.messages.slice(0, -1));

@@ -18,7 +18,7 @@ test.before(async () => {
 const clone = (v) => JSON.parse(JSON.stringify(v));
 const wire = (v) => JSON.stringify(v);
 const marks = (v) => (wire(v).match(/\[history pruned:/g) || []).length;
-const ON = (o = {}) => ({ historyPrune: { triggerBytes: 1024, targetBytes: 0, minFieldBytes: 256, ...o } });
+const ON = (o = {}) => ({ historyTrim: false, historyPrune: { triggerBytes: 1024, targetBytes: 0, minFieldBytes: 256, ...o } });
 const big = (tag) => tag + "\n" + Array.from({ length: 120 }, (_, i) => `${tag} row ${i} ${"z".repeat(20)}`).join("\n");
 function run(body, proto, options) {
   const work = clone(body);
@@ -143,7 +143,7 @@ test("historyTrim + prune keeps a live reference's source visible in the actual 
   // Trim alone (prune off) keeps its 0.3.1 behaviour: it cuts an unreferenced long result.
   const trimOnly = run(anthropic([big("A"), big("B"), big("C")]), "anthropic",
     { historyTrim: { maxToolLength: 256 } }).work;
-  assert.ok(trimOnly.messages[2].content[0].content.endsWith("...[truncated]"));
+  assert.match(trimOnly.messages[2].content[0].content, /\.\.\.\[truncated\]( \[recall: [^\]]+\])?$/);
 });
 
 // ---------------------------------------------------------------------------
@@ -255,7 +255,10 @@ test("cache-aligned batches hold the pruned prefix byte-identical across appende
 // ---------------------------------------------------------------------------
 
 test("rolling tail cache_control keeps small requests untouched below watermark, then compacts in batches above it", () => {
+  // historyTrim is isolated out: it is default-on and would cut the ladder results below the
+  // prune trigger before prune runs, so this test locks down prune + rolling tail only.
   const options = {
+    historyTrim: false,
     historyPrune: { triggerBytes: 25000, targetBytes: 12000, minFieldBytes: 256 },
     cacheControl: "off",
     toolDedupe: false,

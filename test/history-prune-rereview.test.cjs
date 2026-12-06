@@ -14,7 +14,7 @@ test.before(async () => { ({ onRequest } = await import(pathToFileURL(MW).href))
 const clone = (v) => JSON.parse(JSON.stringify(v));
 const wire = (v) => JSON.stringify(v);
 const marks = (v) => (wire(v).match(/\[history pruned:/g) || []).length;
-const ON = (o = {}) => ({ historyPrune: { triggerBytes: 1024, targetBytes: 0, minFieldBytes: 256, ...o } });
+const ON = (o = {}) => ({ historyTrim: false, historyPrune: { triggerBytes: 1024, targetBytes: 0, minFieldBytes: 256, ...o } });
 const big = (t) => t + "\n" + Array.from({ length: 120 }, (_, i) => `${t} r${i} ${"z".repeat(20)}`).join("\n");
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+Xl1sAAAAASUVORK5CYII=";
 const image = () => ({ type: "image", source: { type: "base64", media_type: "image/png", data: PNG } });

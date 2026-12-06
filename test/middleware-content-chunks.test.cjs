@@ -42,9 +42,14 @@ const utf8 = (s) => Buffer.byteLength(s, "utf8");
 const wire = (s) => Buffer.byteLength(JSON.stringify(s), "utf8") - 2;
 
 function run(body, protocol, options) {
+  // historyTrim is isolated out here: this file locks down dedupe, and trim (default-on) rewrites
+  // history before the dedupe index is built, which would change the markers under test. A test
+  // that wants trim passes it explicitly and wins over this default. Default-trim behaviour is
+  // covered in safe-defaults and by scripts/replay.mjs.
+  const opts = { historyTrim: false, ...(options || {}) };
   const rows = protocol === "responses" ? body.input : protocol === "gemini" ? body.contents : body.messages;
   const historyBefore = rows.length > 1 ? JSON.stringify(rows.slice(0, -1)) : "";
-  onRequest(body, { protocol, options });
+  onRequest(body, { protocol, options: opts });
   const historyAfter = rows.length > 1 ? JSON.stringify(rows.slice(0, -1)) : "";
   return { rows, last: rows[rows.length - 1], historyUnchanged: historyBefore === historyAfter };
 }

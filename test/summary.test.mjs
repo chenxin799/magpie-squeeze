@@ -1,0 +1,456 @@
+// Regression tests for L2 LLM summarization compression (squeeze.summary.js + hook wiring).
+//
+// Run: node --test test/summary.test.mjs
+//
+// No network, no model calls: every summarizer here is a stub. The stub proves the
+// gates → span → prompt → validate → replace mechanics and the byte effect; it says
+// nothing about real summary quality. The hook tests need no sharp: the bodies carry no
+// images, so the hook's image path is the empty-slots early return.
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+// Point the hook's on-disk caches at a throwaway directory before the hook module is
+// imported, so tests neither read nor write the user's real cache/recall log.
+const tempCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "squeeze-test-cache-"));
+process.env.XDG_CACHE_HOME = tempCacheDir;
+test.after(() => new Promise((resolve) => fs.rm(tempCacheDir, { recursive: true, force: true }, resolve)));
+
+const ROOT = path.resolve(import.meta.dirname, "..");
+const SUMMARY = path.join(ROOT, "squeeze.summary.js");
+const HOOKS = path.join(ROOT, "squeeze.hooks.js");
+
+const {
+  SUMMARY_DEFAULTS,
+  SUMMARY_MARKER,
+  resolveSummarizeOptions,
+  evaluateGates,
+  selectSpan,
+  buildPromptWithLimit,
+  validateSummary,
+  runSummarization,
+  httpChatSummarizer,
+} = await import(pathToFileURL(SUMMARY).href);
+const { onRequest: hookOnRequest } = await import(pathToFileURL(HOOKS).href);
+
+const clone = (v) => JSON.parse(JSON.stringify(v));
+
+// --- builders ---------------------------------------------------------------
+
+const textBlock = (text) => ({ type: "text", text });
+const prose = (n, seed = "p") => (seed + " ").repeat(Math.ceil(n / 2)).slice(0, n);
+
+// An anthropic body with `turns` user/assistant exchanges. Each turn: user prompt (prose),
+// assistant reply (prose), assistant tool_use, tool_result (tool text). `proseChars` controls
+// the assistant prose per turn; `toolChars` the tool-result text per turn.
+function anthBody({ turns = 3, proseChars = 8000, toolChars = 2000, userChars = 500 } = {}) {
+  const messages = [];
+  for (let i = 0; i < turns; i++) {
+    messages.push({ role: "user", content: [textBlock("user turn " + i + " " + prose(userChars, "u" + i))] });
+    messages.push({ role: "assistant", content: [textBlock("assistant turn " + i + " " + prose(proseChars, "a" + i))] });
+    messages.push({
+      role: "assistant",
+      content: [{ type: "tool_use", id: "call-" + i, name: "Read", input: { path: "src/f" + i + ".js" } }],
+    });
+    messages.push({
+      role: "user",
+      content: [{
+        type: "tool_result",
+        tool_use_id: "call-" + i,
+        content: [{ type: "text", text: "tool output " + i + " " + prose(toolChars, "t" + i) }],
+      }],
+    });
+  }
+  // Current turn: a fresh user message with no reply yet.
+  messages.push({ role: "user", content: [textBlock("current question " + prose(200, "q"))] });
+  return { model: "test-model", messages };
+}
+
+const SMALL_WINDOW = {
+  enabled: true,
+  windowChars: 20000,
+  contextRatio: 0.8,
+  proseRatio: 0.5,
+  minSpanChars: 1000,
+  retainTurns: 1,
+  timeoutMs: 5000,
+};
+
+const stubSummary = "[stub summary] Progress: work continued. Decisions: keep pruning. "
+  + "Constraints: none. Remaining work: continue. Critical data: none. "
+  + "Sources: [source: user words] for the goal; [source: tool output] for files.";
+
+const stubFn = async () => stubSummary;
+
+// --- option resolution ------------------------------------------------------
+
+test("resolveSummarizeOptions: default is off, no summarizer reachable by default", () => {
+  const d = resolveSummarizeOptions(undefined);
+  assert.equal(d.enabled, false);
+  assert.equal(d.windowChars, SUMMARY_DEFAULTS.windowChars);
+  assert.equal(d.contextRatio, 0.8);
+  assert.equal(d.proseRatio, 0.5);
+  assert.equal(d.maxSummaryChars, 4096);
+  assert.equal(d.minSpanChars, 20000);
+  assert.equal(d.retainTurns, 1);
+  assert.equal(d.timeoutMs, 60000);
+  assert.equal(resolveSummarizeOptions(false).enabled, false);
+  assert.equal(resolveSummarizeOptions(true).enabled, true);
+});
+
+test("resolveSummarizeOptions: out-of-range values are clamped, never throw", () => {
+  const o = resolveSummarizeOptions({
+    enabled: true, windowChars: 10, contextRatio: 2, proseRatio: -1,
+    maxSummaryChars: 1, minSpanChars: -5, retainTurns: 0, timeoutMs: 1,
+  });
+  assert.equal(o.windowChars, 1024);
+  assert.equal(o.contextRatio, 1);
+  assert.equal(o.proseRatio, 0);
+  assert.equal(o.maxSummaryChars, 256);
+  assert.equal(o.minSpanChars, 0);
+  assert.equal(o.retainTurns, 1);
+  assert.equal(o.timeoutMs, 1000);
+});
+
+// --- gates ------------------------------------------------------------------
+
+test("gates block a small request: body byte-identical, reason reported", async () => {
+  const body = anthBody({ turns: 1, proseChars: 100, toolChars: 100 });
+  const before = JSON.stringify(body);
+  const ctx = { protocol: "anthropic", options: { summarize: SMALL_WINDOW }, summarize: stubFn };
+  const res = await runSummarization(body, ctx);
+  assert.equal(res.applied, false);
+  assert.equal(res.reason, "gates");
+  assert.equal(JSON.stringify(body), before);
+});
+
+test("gates pass on a prose-heavy request: span replaced by one checkpoint, tail kept", async () => {
+  const body = anthBody({ turns: 3, proseChars: 8000, toolChars: 2000 });
+  const before = clone(body);
+  const ctx = { protocol: "anthropic", options: { summarize: SMALL_WINDOW }, summarize: stubFn };
+  const res = await runSummarization(body, ctx);
+  assert.equal(res.applied, true);
+  assert.equal(res.reason, "ok");
+  assert.ok(res.savedChars > 0);
+  assert.ok(res.spanRows > 0);
+  // Row 0 is now the single summary checkpoint; the retained tail is byte-identical.
+  const first = body.messages[0];
+  assert.equal(first.role, "user");
+  const firstText = Array.isArray(first.content) ? first.content[0].text : first.content;
+  assert.ok(firstText.startsWith(SUMMARY_MARKER), "checkpoint starts with the summary marker");
+  assert.ok(firstText.includes(stubSummary.slice(0, 40)));
+  assert.ok(firstText.includes("recall log") || firstText.includes("NOT retained"));
+  const tail = body.messages.slice(1);
+  const origTail = before.messages.slice(res.spanRows);
+  assert.deepEqual(tail, origTail);
+  assert.ok(body.messages.length < before.messages.length);
+});
+
+test("turn boundaries ignore tool-result rows: the retained tail is a whole turn", async () => {
+  // Anthropic tool results also carry role "user". Counting them as turn boundaries would
+  // retain only the last tool result instead of the last complete turn. The span must end
+  // at the second-to-last genuine user prompt (row 8 of 13), keeping turn 2 whole.
+  const body = anthBody({ turns: 3, proseChars: 8000, toolChars: 2000 });
+  const ctx = { protocol: "anthropic", options: { summarize: SMALL_WINDOW }, summarize: stubFn };
+  const res = await runSummarization(body, ctx);
+  assert.equal(res.applied, true);
+  assert.equal(res.spanRows, 8);
+  const tail = body.messages.slice(1);
+  assert.ok(tail[0].content[0].text.startsWith("user turn 2"),
+    "retained tail starts with the last complete turn's user prompt, got: "
+    + tail[0].content[0].text.slice(0, 40));
+  // The last complete turn is whole: prompt, assistant reply, tool call, tool result.
+  assert.equal(tail.length, 5);
+  assert.equal(tail[3].content[0].type, "tool_result");
+});
+
+test("prompt reuses the exact live prefix: clone + one instruction row, nothing rebuilt", async () => {
+  const body = anthBody({ turns: 3, proseChars: 8000, toolChars: 2000 });
+  const before = clone(body);
+  let captured = null;
+  const spy = async (promptBody) => { captured = promptBody; return stubSummary; };
+  const ctx = { protocol: "anthropic", options: { summarize: SMALL_WINDOW }, summarize: spy };
+  const res = await runSummarization(body, ctx);
+  assert.equal(res.applied, true);
+  assert.ok(captured);
+  // Every row of the live body appears byte-identical at the head of the prompt...
+  assert.deepEqual(captured.messages.slice(0, before.messages.length), before.messages);
+  // ...plus exactly one appended instruction row, and nothing else.
+  assert.equal(captured.messages.length, before.messages.length + 1);
+  const last = captured.messages[captured.messages.length - 1];
+  assert.equal(last.role, "user");
+  const lastText = typeof last.content === "string" ? last.content : last.content[0].text;
+  assert.ok(lastText.includes("[source: tool output]"));
+  assert.ok(lastText.includes("[source: user words]"));
+  assert.ok(lastText.includes("EMPTY"));
+  // The live body itself was only changed by the splice, not by prompt construction.
+  assert.equal(body.messages[0].role, "user");
+});
+
+// --- failure paths: the original is always kept --------------------------------
+
+test("no summarizer configured: enabled but nothing to call keeps the original", async () => {
+  const body = anthBody({ turns: 3, proseChars: 8000, toolChars: 2000 });
+  const before = JSON.stringify(body);
+  const ctx = { protocol: "anthropic", options: { summarize: SMALL_WINDOW } };
+  const res = await runSummarization(body, ctx);
+  assert.equal(res.applied, false);
+  assert.equal(res.reason, "no-summarizer");
+  assert.equal(JSON.stringify(body), before);
+});
+
+test("disabled by default: even a ctx.summarize function is ignored when not enabled", async () => {
+  const body = anthBody({ turns: 3, proseChars: 8000, toolChars: 2000 });
+  const before = JSON.stringify(body);
+  const ctx = { protocol: "anthropic", options: {}, summarize: stubFn };
+  const res = await runSummarization(body, ctx);
+  assert.equal(res.applied, false);
+  assert.equal(res.reason, "disabled");
+  assert.equal(JSON.stringify(body), before);
+});
+
+test("a throwing summarizer keeps the original byte-identical", async () => {
+  const body = anthBody({ turns: 3, proseChars: 8000, toolChars: 2000 });
+  const before = JSON.stringify(body);
+  const ctx = {
+    protocol: "anthropic",
+    options: { summarize: SMALL_WINDOW },
+    summarize: async () => { throw new Error("model exploded"); },
+  };
+  const res = await runSummarization(body, ctx);
+  assert.equal(res.applied, false);
+  assert.equal(res.reason, "error");
+  assert.equal(JSON.stringify(body), before);
+});
+
+test("empty and EMPTY summaries keep the original", async () => {
+  for (const text of ["", "   ", "EMPTY", "  EMPTY  "]) {
+    const body = anthBody({ turns: 3, proseChars: 8000, toolChars: 2000 });
+    const before = JSON.stringify(body);
+    const ctx = { protocol: "anthropic", options: { summarize: SMALL_WINDOW }, summarize: async () => text };
+    const res = await runSummarization(body, ctx);
+    assert.equal(res.applied, false);
+    assert.equal(res.reason, "invalid-summary");
+    assert.equal(JSON.stringify(body), before);
+  }
+});
+
+test("a summary no shorter than its span keeps the original", async () => {
+  const body = anthBody({ turns: 3, proseChars: 8000, toolChars: 2000 });
+  const before = JSON.stringify(body);
+  // A summary longer than the span: validateSummary rejects it before any splice.
+  const long = "x".repeat(60000);
+  const ctx = { protocol: "anthropic", options: { summarize: SMALL_WINDOW }, summarize: async () => long };
+  const res = await runSummarization(body, ctx);
+  assert.equal(res.applied, false);
+  assert.equal(res.reason, "invalid-summary");
+  assert.equal(JSON.stringify(body), before);
+});
+
+test("a slow summarizer times out inside the bound and keeps the original", async () => {
+  const body = anthBody({ turns: 3, proseChars: 8000, toolChars: 2000 });
+  const before = JSON.stringify(body);
+  const ctx = {
+    protocol: "anthropic",
+    options: { summarize: { ...SMALL_WINDOW, timeoutMs: 50 } },
+    summarize: () => new Promise(() => {}), // never resolves
+  };
+  const t0 = Date.now();
+  const res = await runSummarization(body, ctx);
+  const elapsed = Date.now() - t0;
+  assert.equal(res.applied, false);
+  assert.equal(res.reason, "timeout");
+  assert.ok(elapsed < 2000, "timed out promptly, took " + elapsed + " ms");
+  assert.equal(JSON.stringify(body), before);
+});
+
+test("an already-aborted signal cancels without touching the body", async () => {
+  const body = anthBody({ turns: 3, proseChars: 8000, toolChars: 2000 });
+  const before = JSON.stringify(body);
+  const ctrl = new AbortController();
+  ctrl.abort();
+  const ctx = {
+    protocol: "anthropic",
+    options: { summarize: SMALL_WINDOW },
+    signal: ctrl.signal,
+    summarize: () => new Promise(() => {}),
+  };
+  const res = await runSummarization(body, ctx);
+  assert.equal(res.applied, false);
+  assert.equal(res.reason, "cancelled");
+  assert.equal(JSON.stringify(body), before);
+});
+
+// --- span rules ----------------------------------------------------------------
+
+test("second pass is byte-identical: a summary is never re-summarized", async () => {
+  const body = anthBody({ turns: 3, proseChars: 8000, toolChars: 2000 });
+  const ctx = { protocol: "anthropic", options: { summarize: SMALL_WINDOW }, summarize: stubFn };
+  const first = await runSummarization(body, ctx);
+  assert.equal(first.applied, true);
+  const afterFirst = JSON.stringify(body);
+  const second = await runSummarization(body, ctx);
+  assert.equal(second.applied, false);
+  assert.equal(JSON.stringify(body), afterFirst);
+  // Exactly one checkpoint row exists in the whole request.
+  const markers = body.messages.filter((m) => {
+    const c = m.content;
+    const t = typeof c === "string" ? c : Array.isArray(c) && c[0] ? c[0].text : "";
+    return typeof t === "string" && t.startsWith(SUMMARY_MARKER);
+  });
+  assert.equal(markers.length, 1);
+});
+
+test("whole-protected requests (top-level cache_control) are never summarized", async () => {
+  const body = anthBody({ turns: 3, proseChars: 8000, toolChars: 2000 });
+  body.cache_control = { type: "ephemeral" };
+  const before = JSON.stringify(body);
+  const ctx = { protocol: "anthropic", options: { summarize: SMALL_WINDOW }, summarize: stubFn };
+  const res = await runSummarization(body, ctx);
+  assert.equal(res.applied, false);
+  assert.equal(res.reason, "protected");
+  assert.equal(JSON.stringify(body), before);
+});
+
+test("a signed row inside the span stops the span before it", async () => {
+  const body = anthBody({ turns: 3, proseChars: 8000, toolChars: 2000 });
+  // Sign the second row (an assistant prose block): it must survive verbatim.
+  body.messages[1].content[0].signature = "deadbeef";
+  const signedText = body.messages[1].content[0].text;
+  // The span truncates to row 0 alone, so lower the minimum span for this case.
+  const ctx = {
+    protocol: "anthropic",
+    options: { summarize: { ...SMALL_WINDOW, minSpanChars: 100 } },
+    summarize: stubFn,
+  };
+  const res = await runSummarization(body, ctx);
+  assert.equal(res.applied, true);
+  assert.ok(res.spanRows <= 1, "span ends before the signed row, got " + res.spanRows);
+  const kept = body.messages.find((m) => {
+    const c = m.content;
+    return Array.isArray(c) && c.some((b) => b && b.signature === "deadbeef");
+  });
+  assert.ok(kept, "signed row is still in the request");
+  assert.equal(kept.content[0].text, signedText);
+});
+
+test("tool-heavy history does not pass the prose gate: the fixture's shape stays blocked", async () => {
+  // Mirrors the sanitized fixture: ~400k chars of tool output, ~36 chars of prose.
+  const body = anthBody({ turns: 3, proseChars: 12, toolChars: 130000, userChars: 12 });
+  const gates = evaluateGates(body, "anthropic", resolveSummarizeOptions(SMALL_WINDOW));
+  assert.equal(gates.pass, false);
+  assert.equal(gates.reason, "prose-below-line");
+  const before = JSON.stringify(body);
+  const ctx = { protocol: "anthropic", options: { summarize: SMALL_WINDOW }, summarize: stubFn };
+  const res = await runSummarization(body, ctx);
+  assert.equal(res.applied, false);
+  assert.equal(JSON.stringify(body), before);
+});
+
+// --- validation units -----------------------------------------------------------
+
+test("validateSummary: rejects non-strings, over-cap and not-shorter summaries", () => {
+  // NB: maxSummaryChars clamps to a 256 floor, so the cap under test must clear it.
+  const opts = resolveSummarizeOptions({ enabled: true, maxSummaryChars: 300 });
+  assert.equal(validateSummary(null, 1000, opts).ok, false);
+  assert.equal(validateSummary("x".repeat(301), 1000, opts).ok, false);
+  assert.equal(validateSummary("x".repeat(1000), 1000, opts).ok, false);
+  assert.equal(validateSummary("short summary", 1000, opts).ok, true);
+});
+
+// --- HTTP adapter (stubbed fetch, no network) -----------------------------------
+
+test("httpChatSummarizer posts the live messages and returns the completion text", async () => {
+  const seen = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url, init });
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ choices: [{ message: { content: "adapter summary" } }] }),
+    };
+  };
+  try {
+    const fn = httpChatSummarizer({
+      endpoint: "http://127.0.0.1:9/v1/chat/completions",
+      model: "demo-model",
+      headers: { authorization: "Bearer test-key" },
+    });
+    const body = anthBody({ turns: 1 });
+    const text = await fn(body, {});
+    assert.equal(text, "adapter summary");
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].url, "http://127.0.0.1:9/v1/chat/completions");
+    const sent = JSON.parse(seen[0].init.body);
+    assert.equal(sent.model, "demo-model");
+    assert.equal(sent.stream, false);
+    assert.deepEqual(sent.messages, body.messages);
+    assert.equal(seen[0].init.headers.authorization, "Bearer test-key");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("httpChatSummarizer fails closed on HTTP errors and non-message bodies", async () => {
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => ({ ok: false, status: 500, json: async () => ({}) });
+    const fn = httpChatSummarizer({ endpoint: "http://127.0.0.1:9/v1/chat/completions", model: "m" });
+    await assert.rejects(() => fn(anthBody({ turns: 1 }), {}), /HTTP 500/);
+    // A responses-protocol body has no messages array: the adapter refuses rather than
+    // inventing a request shape.
+    globalThis.fetch = async () => { throw new Error("must not be called"); };
+    await assert.rejects(() => fn({ input: [] }, {}), /messages array/);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+// --- hook wiring ------------------------------------------------------------------
+
+test("hook: summarization applies before the middleware and returns the changed body", async () => {
+  const body = anthBody({ turns: 3, proseChars: 8000, toolChars: 2000 });
+  let reported = null;
+  const ctx = {
+    protocol: "anthropic",
+    options: { summarize: SMALL_WINDOW, recall: false },
+    summarize: stubFn,
+    report(code, count) { reported = [code, count]; },
+  };
+  const out = await hookOnRequest(body, ctx);
+  assert.equal(out, body, "hook returns the body when the summary rewrote it");
+  assert.equal(body.messages[0].role, "user");
+  const firstText = typeof body.messages[0].content === "string"
+    ? body.messages[0].content : body.messages[0].content[0].text;
+  assert.ok(firstText.startsWith(SUMMARY_MARKER));
+  assert.ok(reported && reported[0] === "ready");
+  assert.ok(reported[1] > 0);
+});
+
+test("hook: with the default gates the summary never fires and the body is untouched", async () => {
+  const body = anthBody({ turns: 3, proseChars: 8000, toolChars: 2000 });
+  const before = JSON.stringify(body);
+  const ctx = {
+    protocol: "anthropic",
+    options: { summarize: { enabled: true }, recall: false },
+    summarize: stubFn,
+    report() {},
+  };
+  const out = await hookOnRequest(body, ctx);
+  assert.equal(out, undefined);
+  assert.equal(JSON.stringify(body), before);
+});
+
+test("hook: no summarizer configured means no summary, no failure, images still run", async () => {
+  const body = anthBody({ turns: 1, proseChars: 100, toolChars: 100 });
+  const before = JSON.stringify(body);
+  const ctx = { protocol: "anthropic", options: { recall: false }, report() {} };
+  const out = await hookOnRequest(body, ctx);
+  assert.equal(out, undefined);
+  assert.equal(JSON.stringify(body), before);
+});

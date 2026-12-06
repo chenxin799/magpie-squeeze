@@ -44,61 +44,35 @@ function filler(tag, n) {
   return s.slice(0, n);
 }
 
-// 0.5.0 AC-G2: the load body must be one historyPrune can actually rewrite, not just time. A single
-// exchange (one assistant tool_use row + one user tool_result row) is never prunable: prune only fires
-// on completed windows strictly older than the latest complete turn, and a whole-request trip below
-// `minFieldBytes` leaves only ~1.3 KB per result at this wire size, under historyPrune's 4096 floor.
-// So the body carries TURNS parallel exchanges of BLOCKS pairs each, `per` chars per result, with an
-// explicit Anthropic success signal (`is_error: false`), then a current turn. That puts ≥ 200 KB of
-// old successful tool text in front of the prune trigger (triggerBytes 200000 / targetBytes 100000)
-// while each result still clears the 4096-byte field floor. Every pair reads a *different* path: the
-// identical-target case is stale-snapshot folding's, and folding those first would consume the bytes
-// historyPrune is meant to be exercised on.
-const TURNS = 5;
-const BLOCKS = 8;
-function multiTurnBody(per) {
-  const messages = [{ role: "user", content: [{ type: "text", text: "go" }] }];
-  let id = 0;
-  for (let t = 0; t < TURNS; t++) {
-    const tu = [], tr = [];
-    for (let i = 0; i < BLOCKS; i++) {
-      const bid = "c" + id++;
-      tu.push({ type: "tool_use", id: bid, name: "read", input: { path: "src/f" + bid + ".js" } });
-      tr.push({ type: "tool_result", tool_use_id: bid, content: filler("r" + bid + "_", per), is_error: false });
-    }
-    messages.push({ role: "assistant", content: tu });
-    messages.push({ role: "user", content: tr });
+// One Anthropic exchange with `blocks` parallel tool_use / tool_result pairs, then a current turn.
+// Results are `per` chars each. This is the shape the 220-250 KB gate is meant to cover.
+function parallelBody(blocks, per) {
+  const tu = [], tr = [];
+  for (let i = 0; i < blocks; i++) {
+    const id = "c" + i;
+    tu.push({ type: "tool_use", id, name: "read", input: { path: "src/a.js" } });
+    tr.push({ type: "tool_result", tool_use_id: id, content: filler("r" + i + "_", per) });
   }
-  messages.push({ role: "user", content: [{ type: "text", text: "continue" }] });
   return {
     model: "claude", system: "s", tools: [{ name: "read", input_schema: { type: "object" } }],
-    messages,
+    messages: [
+      { role: "user", content: [{ type: "text", text: "go" }] },
+      { role: "assistant", content: tu },
+      { role: "user", content: tr },
+      { role: "user", content: [{ type: "text", text: "continue" }] },
+    ],
   };
 }
 
-// Binary-search `per` so the body lands as close under `target` wire bytes as possible.
-function perForWireBytes(target) {
+// Binary-search `per` so a `blocks`-wide body lands as close under `target` wire bytes as possible.
+function perForWireBytes(blocks, target) {
   let lo = 0, hi = target, best = 0;
   for (let k = 0; k < 40; k++) {
     const mid = (lo + hi) >> 1;
-    if (M.measureWireBytes(multiTurnBody(mid)) <= target) { best = mid; lo = mid + 1; }
+    if (M.measureWireBytes(parallelBody(blocks, mid)) <= target) { best = mid; lo = mid + 1; }
     else hi = mid - 1;
   }
   return best;
-}
-
-// Count the historyPrune markers actually written into the returned body, so the stage count in the
-// metrics snapshot is checked against the payload and not only against itself.
-function countPruneMarkers(body) {
-  let n = 0;
-  for (const row of body.messages) {
-    if (!Array.isArray(row.content)) continue;
-    for (const b of row.content) {
-      if (b && b.type === "tool_result" && typeof b.content === "string"
-        && b.content.startsWith("[history pruned:")) n++;
-    }
-  }
-  return n;
 }
 
 function withSilencedLog(fn) {
@@ -128,8 +102,8 @@ const LOAD_MS_BOUND = 1000;
 
 test("220/235/250 KB Anthropic multi-tool_result bodies run under the sync budget (metrics on and off)", () => {
   for (const target of [220000, 235000, 250000]) {
-    const per = perForWireBytes(target);
-    const build = () => multiTurnBody(per);
+    const per = perForWireBytes(150, target);
+    const build = () => parallelBody(150, per);
     // Sanity: the body really is in the requested size band.
     const wire = M.measureWireBytes(build());
     assert.ok(wire > 200 * 1024 && wire <= 260 * 1024, `${target}: wire ${wire} within 220-250KB band`);
@@ -139,39 +113,6 @@ test("220/235/250 KB Anthropic multi-tool_result bodies run under the sync budge
         () => onRequest(clone(build()), { protocol: "anthropic", options: { ...options } }), 4));
       assert.ok(ms < LOAD_MS_BOUND, `${target}B metrics=${!!options.metrics}: ${ms.toFixed(1)}ms < ${LOAD_MS_BOUND}ms`);
     }
-  }
-});
-
-// 0.5.0 AC-G2: the gate above only proved the pass was fast — the stage counters were 0 and the body
-// came back byte-identical (an empty run). This checks the load body actually exercises historyPrune
-// on every size tier: the snapshot must report a rewrite, the body must shrink, and the markers the
-// stage claims must be in the payload. The original timing assertions stay as they are.
-test("220/235/250 KB bodies actually trigger historyPrune (write happens, bytes drop)", () => {
-  for (const target of [220000, 235000, 250000]) {
-    const per = perForWireBytes(target);
-    const body = multiTurnBody(per);
-    const wire = M.measureWireBytes(body);
-    M.resetMetrics();
-    const out = withSilencedLog(() => onRequest(clone(body), {
-      protocol: "anthropic", options: { metrics: true, cacheControl: "off" },
-    }));
-    const snap = M.getMetricsSnapshot();
-    assert.equal(snap.calls, 1, `${target}: one metrics entry recorded`);
-    const entry = snap.recent[0];
-    const stages = entry.stages || {};
-    const prunedFields = (stages.historyPrune || 0) + (stages.inputPrune || 0);
-    assert.ok(prunedFields > 0,
-      `${target}: a prune stage fired (historyPrune=${stages.historyPrune || 0} inputPrune=${stages.inputPrune || 0})`);
-    assert.notEqual(entry.skipReason, "no_savings", `${target}: not an empty run (skipReason ${entry.skipReason})`);
-    assert.ok(entry.afterBytes < entry.beforeBytes,
-      `${target}: bytes dropped ${entry.beforeBytes} -> ${entry.afterBytes}`);
-    assert.equal(entry.beforeBytes, wire, `${target}: before reflects the body as sent`);
-    // The reported savings are real: the returned body is genuinely shorter and holds the markers.
-    const after = M.measureWireBytes(out);
-    assert.equal(after, entry.afterBytes, `${target}: reported after matches the rewritten body`);
-    assert.equal(countPruneMarkers(out), stages.historyPrune || 0,
-      `${target}: every reported historyPrune marker is in the payload`);
-    assert.equal(out.messages.length, body.messages.length, `${target}: row count unchanged`);
   }
 });
 

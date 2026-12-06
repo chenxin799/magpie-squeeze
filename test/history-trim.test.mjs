@@ -15,6 +15,7 @@ import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
 import { historyTrim } from "../squeeze.history.js";
 import { onRequest } from "../squeeze.middleware.js";
+import { preparePrune } from "../squeeze.prune.js";
 
 const REF_PATH = "/root/.config/magpie/plugins/node_modules/@magpie-community/middleware-history-trim/history-trim.middleware.js";
 const clone = (v) => JSON.parse(JSON.stringify(v));
@@ -84,17 +85,22 @@ const LONG = ("line of words here ".repeat(400)); // ~8k chars
 // 1. Default off: absence or false leaves the body byte-for-byte alone.
 // ---------------------------------------------------------------------------
 
-test("default off: no historyTrim option and explicit false both return undefined", () => {
+test("default off at the function level; default ON through onRequest (trial)", () => {
   for (const proto of ["anthropic", "chat", "responses", "gemini"]) {
     const mk = { anthropic: anthBody, chat: chatBody, responses: responsesBody, gemini: geminiBody }[proto];
     const body = mk(LONG);
     const snap = JSON.stringify(body);
+    // Direct historyTrim() calls keep the old contract: undefined / false means off.
     assert.equal(historyTrim(clone(body), proto, undefined), undefined, proto + " undefined");
     assert.equal(historyTrim(clone(body), proto, false), undefined, proto + " false");
-    // Untouched through the public entry too.
+    // Explicit false through the public entry still leaves the body byte-identical.
     const b2 = clone(body);
-    onRequest(b2, { protocol: proto, options: {} });
-    assert.equal(JSON.stringify(b2), snap, proto + " onRequest default off");
+    onRequest(b2, { protocol: proto, options: { historyTrim: false } });
+    assert.equal(JSON.stringify(b2), snap, proto + " onRequest explicit false");
+    // But the trial default ({}) now trims: the old tool result is cut, the current turn is not.
+    const b3 = clone(body);
+    onRequest(b3, { protocol: proto, options: {} });
+    assert.notEqual(JSON.stringify(b3), snap, proto + " onRequest default trims");
   }
 });
 
@@ -533,8 +539,9 @@ test("foldBlankLines via onRequest: 8000 suggestion + folding enabled still cuts
     protocol: "anthropic",
     options: { historyTrim: { maxToolLength: 8000, truncationMode: "head", foldBlankLines: true }, cacheControl: "off" },
   });
-  assert.ok(body.messages[2].content[0].content.endsWith("\n...[truncated]"));
-  assert.equal(body.messages[2].content[0].content.length, 8000 + "\n...[truncated]".length);
+  const cut8000 = body.messages[2].content[0].content;
+  assert.match(cut8000, /\n\.\.\.\[truncated\]( \[recall: [^\]]+\])?$/);
+  assert.equal(cut8000.replace(/ \[recall: [^\]]+\]$/, "").length, 8000 + "\n...[truncated]".length);
   assert.equal(body.messages[4].content, "x\n\ny");
 });
 
@@ -646,7 +653,7 @@ test("onRequest: historyTrim on cuts history tool text, leaves the current turn,
   const body = anthBody(LONG, "short current");
   onRequest(body, { protocol: "anthropic", options: { historyTrim: { maxToolLength: 1000 }, cacheControl: "off" } });
   const hist = body.messages[2].content[0];
-  assert.ok(hist.content.endsWith("\n...[truncated]"));
+  assert.match(hist.content, /\n\.\.\.\[truncated\]( \[recall: [^\]]+\])?$/);
   assert.equal(hist.tool_use_id, "a");
   assert.equal(body.messages[4].content, "short current");
 });
@@ -669,7 +676,7 @@ test("onRequest: historyTrim and the current-turn dedupe coexist (history cut be
   assert.ok(after < before, "request should shrink");
   assert.equal(body.messages[2].content[0].tool_use_id, "a");
   assert.equal(body.messages[4].content[0].tool_use_id, "b");
-  assert.ok(body.messages[2].content[0].content.endsWith("\n...[truncated]"), "history was cut");
+  assert.match(body.messages[2].content[0].content, /\n\.\.\.\[truncated\]( \[recall: [^\]]+\])?$/, "history was cut");
 });
 
 test("onRequest: common case — new user turn, old big tool result in history stays, gets cut", () => {
@@ -690,7 +697,7 @@ test("onRequest: common case — new user turn, old big tool result in history s
   onRequest(body, { protocol: "anthropic", options: { historyTrim: { maxToolLength: 800 }, cacheControl: "off" } });
   const after = Buffer.byteLength(JSON.stringify(body), "utf8");
   assert.ok(after < before, "request shrinks");
-  assert.ok(body.messages[2].content[0].content.endsWith("\n...[truncated]"), "old result cut");
+  assert.match(body.messages[2].content[0].content, /\n\.\.\.\[truncated\]( \[recall: [^\]]+\])?$/, "old result cut");
   assert.equal(body.messages[2].content[0].tool_use_id, "a");
   assert.equal(body.messages[6].content, "now do something else", "new user turn untouched");
 });
@@ -729,4 +736,178 @@ test("onRequest: does not auto-add ANY cache breakpoint after rewriting history"
   assert.equal(plain.tools[0].cache_control, undefined, "default off: no automatic tool breakpoint");
   assert.equal(plain.messages[plain.messages.length - 1].content[0].cache_control, undefined,
     "default off: no automatic message breakpoint");
+});
+
+// ---------------------------------------------------------------------------
+// 9. Trial-default defect fixes (historyTrim default-on hardening).
+// ---------------------------------------------------------------------------
+
+test("trial fix: legacy chat role function results are trimmed like role tool", () => {
+  const body = {
+    messages: [
+      { role: "user", content: "go" },
+      { role: "assistant", content: null, function_call: { name: "t", arguments: "{}" } },
+      { role: "function", name: "t", content: "x".repeat(5000) },
+      { role: "assistant", content: "done" },
+      { role: "user", content: "next" },
+    ],
+  };
+  const out = historyTrim(body, "chat", { maxToolLength: 500 });
+  assert.ok(out.messages[2].content.endsWith("\n...[truncated]"), "history function result cut");
+  assert.equal(out.messages[2].name, "t", "function name preserved");
+  // Control: a function result in the current turn is untouched.
+  const cur = {
+    messages: [
+      { role: "user", content: "go" },
+      { role: "assistant", content: null, function_call: { name: "t", arguments: "{}" } },
+      { role: "function", name: "t", content: "x".repeat(5000) },
+    ],
+  };
+  assert.equal(historyTrim(cur, "chat", { maxToolLength: 500 }), undefined, "current turn untouched");
+});
+
+test("trial fix: legacy chat function_call pairs by name for structured mode", () => {
+  const log = Array.from({ length: 100 }, (_, i) => `step ${i} ok`).join("\n")
+    + "\nFAIL something broke\n"
+    + Array.from({ length: 100 }, (_, i) => `step ${i} ok`).join("\n");
+  const body = {
+    messages: [
+      { role: "user", content: "go" },
+      { role: "assistant", content: null, function_call: { name: "bash", arguments: "{}" } },
+      { role: "function", name: "bash", content: log },
+      { role: "assistant", content: "done" },
+      { role: "user", content: "next" },
+    ],
+  };
+  // "bash" is a test-log token: structured mode distils (keeps the FAIL line) instead of head-cutting.
+  const out = historyTrim(body, "chat", { maxToolLength: 2000, truncationMode: "structured" });
+  assert.ok(out.messages[2].content.includes("FAIL something broke"), "distilled output keeps the failure");
+  assert.ok(!out.messages[2].content.endsWith("\n...[truncated]"), "structured distillation, not a head cut");
+  // Control: the same log under a non-test tool name falls back to the head cut.
+  const other = clone(body);
+  other.messages[1].function_call.name = "Read";
+  other.messages[2].name = "Read";
+  const out2 = historyTrim(other, "chat", { maxToolLength: 2000, truncationMode: "structured" });
+  assert.ok(out2.messages[2].content.endsWith("\n...[truncated]"), "non-test tool falls back to head");
+});
+
+test("trial fix: responses custom_tool_call_output is trimmed like function_call_output", () => {
+  const body = {
+    input: [
+      { type: "message", role: "user", content: [{ type: "input_text", text: "go" }] },
+      { type: "custom_tool_call", call_id: "a", name: "t", input: "{}" },
+      { type: "custom_tool_call_output", call_id: "a", output: "x".repeat(5000) },
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: "done" }] },
+      { type: "message", role: "user", content: [{ type: "input_text", text: "next" }] },
+    ],
+  };
+  const out = historyTrim(body, "responses", { maxToolLength: 500 });
+  assert.ok(out.input[2].output.endsWith("\n...[truncated]"), "custom_tool_call_output cut");
+  // Array form: text parts cut in place, block count kept.
+  const arr = clone(body);
+  arr.input[2].output = [{ type: "output_text", text: "y".repeat(3000) }];
+  const out2 = historyTrim(arr, "responses", { maxToolLength: 500 });
+  assert.equal(out2.input[2].output.length, 1, "block count preserved");
+  assert.ok(out2.input[2].output[0].text.endsWith("\n...[truncated]"));
+});
+
+test("trial fix: gemini structured mode receives the tool name (no id needed)", () => {
+  const log = Array.from({ length: 100 }, (_, i) => `step ${i} ok`).join("\n")
+    + "\nFAIL something broke\n"
+    + Array.from({ length: 100 }, (_, i) => `step ${i} ok`).join("\n");
+  const mk = (name) => ({
+    contents: [
+      { role: "user", parts: [{ text: "go" }] },
+      { role: "model", parts: [{ functionCall: { name, args: {} } }] },
+      { role: "user", parts: [{ functionResponse: { name, response: { output: log } } }] },
+      { role: "model", parts: [{ text: "done" }] },
+      { role: "user", parts: [{ text: "next" }] },
+    ],
+  });
+  // Id-less Gemini call + "bash" name: structured mode distils via the test-log tokens.
+  const out = historyTrim(mk("bash"), "gemini", { maxToolLength: 2000, truncationMode: "structured" });
+  const got = out.contents[2].parts[0].functionResponse.response.output;
+  assert.ok(got.includes("FAIL something broke"), "distilled output keeps the failure");
+  assert.ok(!got.endsWith("\n...[truncated]"), "structured distillation, not a head cut");
+  // Control: same log under "Read" falls back to the head cut (name was dropped before the fix).
+  const out2 = historyTrim(mk("Read"), "gemini", { maxToolLength: 2000, truncationMode: "structured" });
+  const got2 = out2.contents[2].parts[0].functionResponse.response.output;
+  assert.ok(got2.endsWith("\n...[truncated]"), "non-test tool falls back to head");
+});
+
+test("trial fix: a guard-pinned field stays verbatim, its sibling still trims", () => {
+  const body = {
+    messages: [
+      { role: "user", content: "go" },
+      { role: "assistant", content: [{ type: "tool_use", id: "a", name: "t", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "a", content: "[history pruned: 5 chars] " + "y".repeat(5000) }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "b", name: "t", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "b", content: "z".repeat(5000) }] },
+      { role: "assistant", content: "done" },
+      { role: "user", content: "next" },
+    ],
+  };
+  // The guard is built from this same object graph, as the middleware does: the preflight pins
+  // the first field (incidental lossy-marker fragment) but not the second.
+  const guard = preparePrune(body, "anthropic", true, {});
+  assert.ok(guard.pinnedFields.size >= 1, "preflight pins the marker-carrying field");
+  const out = historyTrim(body, "anthropic", { maxToolLength: 500 }, guard);
+  assert.ok(out.messages[2].content[0].content.startsWith("[history pruned: 5 chars]"), "pinned field kept whole");
+  assert.equal(out.messages[2].content[0].content.length, "[history pruned: 5 chars] ".length + 5000, "pinned field byte-identical");
+  assert.ok(out.messages[4].content[0].content.endsWith("\n...[truncated]"), "sibling field still trims");
+  // Control: without the guard the pinned field is cut like any other.
+  const control = historyTrim(clone(body), "anthropic", { maxToolLength: 500 });
+  assert.ok(control.messages[2].content[0].content.endsWith("\n...[truncated]"), "no guard: field cut");
+});
+
+test("pin loosening: a history field ending in a bare omission note trims under the loose guard", () => {
+  // The fixture case in miniature: a 5000-char history field whose tail is `[... 42 lines
+  // omitted]` — a bare omission note naming no source. Under the loose default the preflight
+  // does not pin it, so historyTrim cuts it; under strict pinMode the old 0.4.3 rule pins it
+  // whole. The note itself is dropped by the head cut, which is the point: nothing parses it.
+  const field = "y".repeat(5000) + "\n[... 42 lines omitted]";
+  const body = {
+    messages: [
+      { role: "user", content: "go" },
+      { role: "assistant", content: [{ type: "tool_use", id: "a", name: "t", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "a", content: field }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "b", name: "t", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "b", content: "z".repeat(5000) }] },
+      { role: "assistant", content: "done" },
+      { role: "user", content: "next" },
+    ],
+  };
+  const loose = preparePrune(body, "anthropic", true, {});
+  assert.equal(loose.pinMode, "loose", "default pinMode is loose");
+  assert.equal(loose.pinnedFields.size, 0, "loose: the bare-note field is not pinned");
+  const out = historyTrim(body, "anthropic", { maxToolLength: 500 }, loose);
+  assert.ok(out.messages[2].content[0].content.endsWith("\n...[truncated]"), "loose: field cut");
+  assert.ok(!out.messages[2].content[0].content.includes("lines omitted]"), "loose: the note is gone with the cut tail");
+  const strictBody = clone(body);
+  const strict = preparePrune(strictBody, "anthropic", { pinMode: "strict" }, {});
+  assert.equal(strict.pinnedFields.size, 1, "strict: the same field pins");
+  const kept = historyTrim(strictBody, "anthropic", { maxToolLength: 500 }, strict);
+  assert.equal(kept.messages[2].content[0].content, field, "strict: field kept byte-identical");
+});
+
+test("trial fix: foldBlankLines skips every marker family, not just the identical one", () => {
+  for (const marked of [
+    "[leading 99 chars repeated from message 2 text 1, omitted]\n\n\n\ntail text here",
+    "[trailing 99 chars repeated from message 2 text 1, omitted]\n\n\n\ntail text here",
+    "[history pruned: 14337 chars from tool \"bash\"; success: exit_code 0]\n\n\n\ntail",
+    "[structured trim: kept 3 of 9 sections]\n\n\n\ntail",
+    "[input pruned: 4000 chars of \"Write\" on \"a.js\" superseded by message 4]\n\n\n\ntail",
+    "[stale snapshot: file a.js superseded]\n\n\n\ntail",
+  ]) {
+    assert.equal(historyTrim(foldBody(marked), "anthropic", { foldBlankLines: true }), undefined,
+      "marker-bearing text must not be folded: " + marked.slice(0, 40));
+  }
+  // Control: the same blank runs without a marker still fold.
+  const out = historyTrim(foldBody("a\n\n\n\nb"), "anthropic", { foldBlankLines: true });
+  assert.equal(out.messages[0].content, "a\n\nb");
+});
+
+test("trial fix: head mode cuts a long single-token text (no silent no-op)", () => {
+  const out = historyTrim(anthBody("x".repeat(5000)), "anthropic", { maxToolLength: 2000 });
+  assert.equal(out.messages[2].content[0].content, "x".repeat(2000) + "\n...[truncated]");
 });
