@@ -18,8 +18,6 @@ tool text is deduplicated, stale snapshots and old tool results are folded or pr
 
 **[Quick start](#-quick-start)** &nbsp;·&nbsp; **[Is it for you](#-is-squeeze-for-you)** &nbsp;·&nbsp; **[How it works](#-how-it-works)** &nbsp;·&nbsp; **[Options](#options)** &nbsp;·&nbsp; **[Protocols](#supported-protocols)** &nbsp;·&nbsp; **[Changelog](#050)**
 
-> **⚠️ Honest note — read this first.** By default this plugin **rewrites tool output**: `toolDedupe`, `historyPrune` (cache-aligned batches), `snapshotFold`, `inputPrune`, `historyTrim` (trial since 0.5.0) and `slimOnArrival` are **on**, and duplicate images are **replaced by placeholders**. Rewriting changes the bytes sent upstream, so when the client resends its history the prompt-prefix cache usually misses from the rewritten point onward — you save bytes on this request but can lose next-turn cache reuse. That is a per-request data reduction, **not a guaranteed lower bill**; check the provider's own `usage`. Pruning is **lossy**, but **reversible while `recall` is on (the default)**: every pruned original is kept verbatim in a local append-only log and each stub carries a `[recall: ...]` label to fetch it back. To opt out, use `{"toolDedupe":false,"historyPrune":false,"inputPrune":false,"snapshotFold":false,"historyTrim":false}` (and `{"imageDedupe":false}` for images).
-
 </div>
 
 <br>
