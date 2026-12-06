@@ -76,7 +76,7 @@ function supersedeAnthropic(readInput, opts = {}) {
 
 // ---------------------------------------------------------------------------
 // 1. supersedeWrites
-// ---------------------------------------------------------------------------     
+// ---------------------------------------------------------------------------
 
 test("supersedeWrites: a Write input superseded by a later successful full Read is pruned", () => {
   const body = supersedeAnthropic({ file_path: "/a.js" });
