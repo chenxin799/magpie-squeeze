@@ -549,7 +549,7 @@ The gateway config above covers the common migration paths of two older plugins,
 magpie plugin rm magpie-squeeze
 ```
 
-Or by path: `magpie plugin rm "C:/Users/20438/Desktop/picture slime/magpie-squeeze"`.
+Or by path: `magpie plugin rm "/path/to/magpie-squeeze"`.
 
 ## Known limits
 
