@@ -37,8 +37,6 @@ If all you want is "send fewer bytes without the model seeing less", leave text 
 
 ## 🧩 How it works
 
-> Two-line summary: **(1) tool output is rewritten by default** — this turn's dedupe, stale-snapshot folding, old-result pruning, historical argument pruning, history trimming and arrival slimming are on; old successful results become a one-line marker the model can no longer read (recoverable from the local recall log), and rewritten bytes usually miss the next turn's prompt-prefix cache (smaller request, not a guaranteed lower bill). **(2) safe image handling stays** — images are re-encoded and duplicate images become placeholders, while a cache breakpoint protects exactly the prefix it covers. Roll back text with `{"toolDedupe":false,"historyPrune":false}`, or add `{"inputPrune":false,"snapshotFold":false,"historyTrim":false,"imageDedupe":false}` for a complete passthrough.
-
 ```
 Client  ──►  Magpie gateway  ──►  Provider
                  ├─ Bun async hook (real sharp decode)
@@ -490,7 +488,6 @@ Or by path: `magpie plugin rm "C:/Users/20438/Desktop/picture slime/magpie-squee
 - Image transfer can be measured directly in bytes. Visual tokens are computed from a specific model's image size, tiling and detail settings; JPEG file size cannot be converted to tokens directly.
 - **The middleware has no I/O**: moejs has no fetch / timers / Node APIs, so image decoding can only happen in the Bun hook.
 - **Don't change parameters or upgrade sharp mid-session**: a change in encoding parameters or encoder version can change the generated image. Switching at the start of a new session is recommended.
-- **Text is compressed by default**: `toolDedupe`, `historyPrune`, `snapshotFold`, `inputPrune`, `historyTrim` and `slimOnArrival` are on; use the explicit `false` switches for no rewriting. Rewriting tool text can affect the next turn's provider prefix cache; verify the benefit yourself via usage. `truncateToolText` and `structuredTrim` stay off by default.
 - **A very large history stops `historyPrune` entirely, fail-closed**: past the character budget (`historyPrune.scanMax`, 8 MiB default, 16 MiB max) or the preflight's 16,384-node visit cap (≈ 970 tool-result rows, not configurable), the prune plan refuses and the request goes out byte-for-byte unchanged — not compressed, not corrupted. Measured: 100 rows × 60 KB compress, 140 × 60 KB do not; 960 rows × 6 KB do, 980 do not. Raising `scanMax` recovers the character case only.
 - **The recall log is bounded and its old tokens expire**: 512 records / 32 MiB / 7 days, oldest evicted first. A long session can evict records that earlier stubs still point at; those tokens then return `not found`. The hook reports a log that cannot be written, but not records the caps evicted later — treat the caps as the lifetime of a token.
 - **`summarize` only compacts the oldest span** (never the whole history) and only when a summarizer is configured; it is off by default. A session containing rows the recall log can never hold (under `minLogChars`, already-marked text) compresses less, because the summary span stops before them.
