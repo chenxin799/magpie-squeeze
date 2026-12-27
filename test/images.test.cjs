@@ -584,7 +584,7 @@ test("hook: a no-benefit PNG is encoded once, then reused across requests and a 
   const sharp = await getSharp();
   if (!sharp) return t.skip("sharp not installed");
   const png = await makeNoBenefitScreenshot(sharp, 0);
-  clearHookCache();
+  await resetHookCaches();
   const options = { minBytes: 1, selfTimeoutMs: 30000 };
 
   // 1) The first request must actually encode and then keep the original bytes.
@@ -672,7 +672,7 @@ test("hook: changing any result-affecting option allows a fresh attempt", async 
   ];
 
   // Seed the verdict for the base recipe and confirm it suppresses the encode.
-  clearHookCache();
+  await resetHookCaches();
   assert.ok((await encodeCountFor(sharp, png, base)).encodes >= 1);
   assert.equal((await encodeCountFor(sharp, png, base)).encodes, 0);
 
@@ -741,7 +741,7 @@ test("hook: an encoder exception leaves no verdict, so a later request retries",
 test("hook: unsupported, invalid and under-minBytes images never record a verdict", async (t) => {
   const sharp = await getSharp();
   if (!sharp) return t.skip("sharp not installed");
-  clearHookCache();
+  await resetHookCaches();
 
   // WebP passes through without decoding, so no verdict is warranted.
   const webp = await makeSource(sharp, { format: "webp", width: 240, height: 180 });
@@ -813,7 +813,7 @@ test("hook: a positive cache hit is not re-encoded and is unaffected by the verd
   if (!sharp) return t.skip("sharp not installed");
   // A noisy JPEG whose re-encode is far below the 5% threshold, so it is stored in the positive cache.
   const jpg = await makeSource(sharp, { format: "jpeg", quality: 100, width: 800, height: 600 });
-  clearHookCache();
+  await resetHookCaches();
   const options = { minBytes: 1, selfTimeoutMs: 30000, maxEdge: 200, quality: 80 };
 
   const firstCounter = countEncodes(sharp);
