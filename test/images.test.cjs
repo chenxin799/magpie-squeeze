@@ -37,7 +37,10 @@ let sharpMemo; // undefined = not probed yet, null = unavailable, otherwise the 
 async function getSharp() {
   if (sharpMemo !== undefined) return sharpMemo;
   try {
-    sharpMemo = (await import(pathToFileURL(require.resolve("sharp")).href)).default;
+    // Import the same entry the hook imports (bare specifier): 0.35.x ships CJS and ESM entries,
+    // and importing by resolved path (the CJS file) yields a different prototype than the hook's
+    // import("sharp") (the ESM file), so the encode counter would miss every encode under Node 22.
+    sharpMemo = (await import("sharp")).default;
   } catch {
     sharpMemo = null;
   }
