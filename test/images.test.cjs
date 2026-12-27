@@ -496,7 +496,7 @@ test("hook: distinct originals are never conflated by the reuse memo", async (t)
 
 const CHILD = path.join(__dirname, "..", "test-support", "image-nobenefit-child.mjs");
 // The hook reads XDG_CACHE_HOME (set to tempCacheDir above) when imported, so this is its cache dir.
-const HOOK_CACHE = path.join(tempCacheDir, "magpie-squeeze", "img-v3");
+const HOOK_CACHE = path.join(tempCacheDir, "magpie-squeeze", "img-v4");
 
 // A reproducible 2880x1800 reviewer-sized PNG that re-encodes LARGER than the original in every mode:
 // flat screenshot-like panels make the source tiny, while a full PNG re-encode of the raw pixels does
@@ -526,6 +526,14 @@ async function makeNoBenefitScreenshot(sharp, seed) {
 
 function clearHookCache() {
   fs.rmSync(HOOK_CACHE, { recursive: true, force: true });
+}
+
+// 0.5.2: the hook keeps bounded in-process caches alongside the disk records. Clear them whenever a
+// test wants to start truly cold (it is loaded through a dynamic import(), so call via loadHook()).
+async function resetHookCaches() {
+  clearHookCache();
+  const { resetImageCachesForTests } = await loadHook();
+  resetImageCachesForTests?.();
 }
 
 // Verdict files are named <slot>.none in the same slot layout as the positive image cache.
@@ -620,7 +628,7 @@ test("hook: a no-benefit verdict is bound to the original, MIME, recipe and size
   const sharp = await getSharp();
   if (!sharp) return t.skip("sharp not installed");
   const png = await makeNoBenefitScreenshot(sharp, 0);
-  clearHookCache();
+  await resetHookCaches();
   const options = { minBytes: 1, selfTimeoutMs: 30000 };
 
   await encodeCountFor(sharp, png, options);
@@ -681,7 +689,7 @@ test("hook: an aborted or timed-out encode does not leave a no-benefit verdict",
   const options = { minBytes: 1, selfTimeoutMs: 30000 };
 
   // A signal already aborted before the request starts: the hook bails out without encoding.
-  clearHookCache();
+  await resetHookCaches();
   const pre = new AbortController();
   pre.abort();
   const aborted = await encodeCountFor(sharp, png, options, pre.signal);
@@ -703,7 +711,7 @@ test("hook: an encoder exception leaves no verdict, so a later request retries",
   if (!sharp) return t.skip("sharp not installed");
   const png = await makeNoBenefitScreenshot(sharp, 0);
   const options = { minBytes: 1, selfTimeoutMs: 30000 };
-  clearHookCache();
+  await resetHookCaches();
 
   // Make the actual encode call (the PNG paths end in one sharp toBuffer) throw once, then restore.
   const proto = Object.getPrototypeOf(sharp(Buffer.from([1, 2, 3])));
@@ -757,7 +765,7 @@ test("hook: a corrupted or wrong verdict file is a safe miss and never blocks en
   const png = await makeNoBenefitScreenshot(sharp, 0);
   const options = { minBytes: 1, selfTimeoutMs: 30000 };
 
-  clearHookCache();
+  await resetHookCaches();
   await encodeCountFor(sharp, png, options);
   const file = decisionFiles()[0];
   assert.ok(file, "a verdict should have been written");
@@ -784,7 +792,7 @@ test("hook: an unwritable cache directory still lets the request pass through un
   const sharp = await getSharp();
   if (!sharp) return t.skip("sharp not installed");
   const png = await makeNoBenefitScreenshot(sharp, 0);
-  clearHookCache();
+  await resetHookCaches();
 
   // Make the cache root a regular file so mkdir/write fail. The import-time path already points here.
   fs.mkdirSync(path.dirname(HOOK_CACHE), { recursive: true });

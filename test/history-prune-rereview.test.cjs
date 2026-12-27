@@ -34,11 +34,12 @@ test("R1: a late-phase budget failure passes the WHOLE request through, no break
   const body = anth([big("A"), big("B"), big("C")]);
   body.tools = [{ name: "bash", input_schema: { type: "object" } }];
   const snap = wire(body);
-  // scanMax small enough that the planner (second phase) runs out, but prepare succeeds.
-  const out = run(body, "anthropic", { ...ON({ scanMax: 16000 }), cacheControl: "auto" });
+  // 0.5.2: the prune scan budget lives in the historyPrune object (historyPrune.scanMax, default
+  // 16 MiB); the middleware-wide scanMax no longer shrinks it. Exhaust the prune budget instead.
+  const out = run(body, "anthropic", { ...ON({ scanMax: 4000 }), cacheControl: "auto" });
   assert.equal(wire(out), snap, "no partial trim/prune/image change and no injected breakpoint");
   // Positive control: ample budget still prunes.
-  assert.ok(marks(run(anth([big("A"), big("B"), big("C")]), "anthropic", ON({ scanMax: 200000 }))) > 0);
+  assert.ok(marks(run(anth([big("A"), big("B"), big("C")]), "anthropic", ON())) > 0);
 });
 
 test("R2: replacing an image must not renumber a live text reference in the same row", () => {

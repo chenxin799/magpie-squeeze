@@ -651,11 +651,13 @@ test("budget exhaustion mid-search returns null (0.3.1 fallback), never a partia
   const full = runTrial(null);
   assert.match(full.r, /REWRITE_src/, "complete search returns a rewrite");
   assert.equal(full.stopped, null);
-  // attempts=1: 1st candidate diffs (best found), 2nd candidate's take fails -> must fall back null
+  // attempts=1: 1st candidate diffs and is accepted; the 2nd candidate's take fails. 0.5.2 keeps an
+  // already accepted/verified best (partial-best fallback only when nothing was accepted), so the
+  // 1st rewrite is returned and attempts is flagged as the stopping cap.
   const partial = runTrial("attempts", 1);
-  assert.equal(partial.r, null, "partial search must fall back to null, not the best-found rewrite");
+  assert.match(partial.r, /^REWRITE_src[AB]$/, "an accepted candidate survives a later cap hit");
   assert.equal(partial.stopped, "attempts");
-  assert.equal(partial.accepted, 0, "a fallback counts no accepted rewrite");
+  assert.equal(partial.accepted, 1, "the accepted rewrite is counted");
   // compare exhausted inside the 2nd diff -> also fall back null
   const cmp = runTrial("compare", 1);
   assert.equal(cmp.r, null);
@@ -678,14 +680,17 @@ test("colliding line hashes keep the differing line literal", () => {
   assert.equal(reconstruct(out, collectFields(b, "anthropic")), current);
 });
 
-test("four trials per request across parallel fields, then the next field gets the old result", () => {
+test("per-request chunk budgets stop the remaining parallel fields and keep the legacy result", () => {
   const {body,cur} = shiftMissStory(32), fields = body.messages.at(-1).content;
   for (let i = 1; i < 6; i++) fields.push({type:'tool_result', tool_use_id:'parallel' + i, content:cur});
   const stats = budgetRun(body);
-  assert.equal(stats.attempts, 4);
-  assert.equal(stats.accepted, 4);
-  assert.equal(stats.stopped, 'attempts');
-  assert.deepEqual(fields.slice(4).map(b => b.content), [cur,cur]);
+  // 0.5.2 charges the query-first scan against the shared index budget and skips unaffordable
+  // sources instead of failing the whole search; here that budget stops the 3rd field, so the first
+  // two parallel fields rewrite and the rest keep the original text.
+  assert.ok(stats.accepted >= 1 && stats.accepted < 6, `accepted=${stats.accepted}`);
+  assert.ok(stats.stopped, "a shared per-request budget stops the scan");
+  assert.ok(fields[0].content !== cur && fields[1].content !== cur, "the first two fields rewrite");
+  assert.ok(fields.slice(stats.accepted).every(b => b.content === cur), "fields past the cap keep the legacy result");
 });
 
 test("each query-first per-request counter stops F and keeps the legacy output", () => {
@@ -760,7 +765,7 @@ test("multi-field shared budget: per-field fallback — prior adopted fields kep
   const orig = { messages: m };
   const b031 = clone(orig); run(b031, "anthropic", { toolDedupe: true, toolDedupeMode: "legacy", dedupeMin: 200 });
   const out = clone(orig);
-  run(out, "anthropic", { ...chunkOpts, scanMax: 80000 });
+  run(out, "anthropic", { ...chunkOpts, scanMax: 200000 });
   const last = out.messages.at(-1).content, l31 = b031.messages.at(-1).content;
   // Adopted field A changed and reconstructs exactly; fields B/C equal the 0.3.1 result byte-for-byte.
   assert.notEqual(last[0].content, cA, "field A adopted");

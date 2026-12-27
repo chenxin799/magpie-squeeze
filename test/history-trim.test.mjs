@@ -238,12 +238,20 @@ test("responses: function_call_output string is cut in history only", () => {
 test("gemini: oversized functionResponse string fields are cut, short ones kept", () => {
   const body = geminiBody(LONG, LONG);
   const histResp = body.contents[2].parts[0].functionResponse.response;
-  histResp.exit_code = 1; // non-string: must survive
+  histResp.exit_code = 0; // non-string: must survive
   const out = historyTrim(body, "gemini", { maxToolLength: 800 });
   const r = out.contents[2].parts[0].functionResponse.response;
   assert.ok(r.stdout.endsWith("\n...[truncated]") || r.stdout.includes("[truncated"));
-  assert.equal(r.exit_code, 1);
+  assert.equal(r.exit_code, 0);
   assert.equal(out.contents[4].parts[0].functionResponse.response.stdout, LONG);
+});
+
+test("gemini: failed functionResponse (non-zero exit_code) stays untouched", () => {
+  const body = geminiBody(LONG, LONG);
+  const histResp = body.contents[2].parts[0].functionResponse.response;
+  histResp.exit_code = 1; // failure envelope: must survive byte-identical
+  const out = historyTrim(body, "gemini", { maxToolLength: 800 });
+  assert.equal(out, undefined, "no rewrite when the only oversized result is a failure");
 });
 
 test("anthropic: array-form tool_result cuts oversized text parts in place, never drops blocks", () => {

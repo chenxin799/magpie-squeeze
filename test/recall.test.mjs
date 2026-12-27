@@ -67,10 +67,14 @@ test("recallTokenForField: map hit wins, miss has no token without inline fallba
     " [recall: tool:Bash#0123456789abcdef]");
   assert.equal(recallTokenForField(map, obj, "other", "abc", { tool: "Bash" }), null);
   assert.equal(recallTokenForField(null, obj, "content", "abc", { tool: "Bash" }), null);
-  // Inline fallback (JSON-string args): tool-only label agrees with the hook's.
-  const token = recallTokenForField(null, obj, "content", "abc", { tool: "Bash", inlineFallback: true });
+  // Inline fallback (JSON-string args): requires inline proof in the map (0.5.2); a bare null map
+  // has no proof and must stay null.
+  assert.equal(recallTokenForField(null, obj, "content", "abc", { tool: "Bash", inlineFallback: true }), null);
+  const label = labelFor({ text: "abc", tool: "Bash" });
+  const proofMap = buildRecallMap([{ facet: "tool:Bash", text: "abc", label }]);
+  const token = recallTokenForField(proofMap, obj, "content", "abc", { tool: "Bash", inlineFallback: true });
   assert.match(token, /^ \[recall: tool:Bash#[0-9a-f]{16}\]$/);
-  assert.equal(token, recallToken(labelFor({ text: "abc", tool: "Bash" })));
+  assert.equal(token, recallToken(label));
 });
 
 // --- store --------------------------------------------------------------------
