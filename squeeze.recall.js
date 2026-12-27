@@ -199,32 +199,28 @@ function hintFromArgs(name, args) {
   return hint;
 }
 
-// Pair tool results with their calls (id match, positional fallback), mirroring resultToolNames
-// in squeeze.prune.js but also returning the call arguments. Returns Map<rowIndex, {name, args}>.
-// Exported for squeeze.stale.js: prune scoring pairs candidates with their calls the same way
-// the recall enumerator does, so the entity for a result row agrees with its recall label.
-export function pairToolCalls(rows, proto) {
-  const callsById = new Map();
-  const callOrder = [];
-  const put = (id, entry) => {
-    if (typeof id === "string" && id) {
-      if (!callsById.has(id)) callsById.set(id, entry);
-    }
-    callOrder.push(entry);
-  };
-  for (const row of rows || []) {
+function callIdOf(value) {
+  return typeof value === "string" && value ? value : null;
+}
+
+// Collect every tool call in row order (including calls whose result is missing or shares a
+// row with sibling calls). The recall enumerator must enumerate the input of every call that
+// inputPrune can edit, not only the last call stored in a row-level pairing map.
+function collectRecallCalls(rows, proto) {
+  const calls = [];
+  for (let i = 0; i < (rows || []).length; i++) {
+    const row = rows[i];
     if (!row || typeof row !== "object") continue;
     if (proto === "anthropic") {
       if (row.role !== "assistant" || !Array.isArray(row.content)) continue;
       for (const b of row.content) {
         if (!b || typeof b !== "object" || b.type !== "tool_use") continue;
-        put(b.id, { name: b.name, args: b.input });
+        calls.push({ row: i, id: callIdOf(b.id), name: b.name, args: b.input, freeform: false });
       }
     } else if (proto === "chat") {
       if (row.role === "function" && !isChatResultRow(row)) {
         // Legacy `role:"function"` also spells a CALL on some hosts (name + arguments, no content).
-        // That is a call row, and pairing it here keeps the positional fallback honest.
-        put(undefined, { name: row.name, args: row.arguments });
+        calls.push({ row: i, id: null, name: row.name, args: row.arguments, freeform: false });
         continue;
       }
       if (row.role !== "assistant") continue;
@@ -232,54 +228,131 @@ export function pairToolCalls(rows, proto) {
         for (const c of row.tool_calls) {
           if (!c || typeof c !== "object") continue;
           const fn = c.function || {};
-          put(c.id, { name: fn.name, args: fn.arguments });
+          calls.push({ row: i, id: callIdOf(c.id), name: fn.name, args: fn.arguments, freeform: false });
         }
       }
       if (row.function_call && typeof row.function_call === "object") {
-        put(undefined, { name: row.function_call.name, args: row.function_call.arguments });
+        calls.push({ row: i, id: null, name: row.function_call.name, args: row.function_call.arguments, freeform: false });
       }
     } else if (proto === "responses") {
-      if (row.type === "function_call" || row.type === "custom_tool_call") {
-        put(row.call_id, { name: row.name, args: row.arguments !== undefined ? row.arguments : row.input });
+      if (row.type === "function_call") {
+        calls.push({ row: i, id: callIdOf(row.call_id), name: row.name, args: row.arguments, freeform: false });
+      } else if (row.type === "custom_tool_call") {
+        // custom_tool_call.input is freeform and pruned as one whole string even when it parses as JSON.
+        calls.push({ row: i, id: callIdOf(row.call_id), name: row.name, args: row.input, freeform: true });
       }
     } else if (proto === "gemini") {
       if (!Array.isArray(row.parts)) continue;
       for (const p of row.parts) {
         if (!p || typeof p !== "object") continue;
         const fn = p.functionCall != null ? p.functionCall : p.function_call;
-        if (fn && typeof fn === "object") put(undefined, { name: fn.name, args: fn.args });
+        if (!fn || typeof fn !== "object") continue;
+        calls.push({ row: i, id: callIdOf(fn.id), name: fn.name, args: fn.args, freeform: false });
       }
     }
   }
-  const byRow = new Map();
-  let positional = 0;
+  return calls;
+}
+
+// Collect every tool-result owner in row order (one per Anthropic tool_result block, Gemini
+// functionResponse part, etc.). owner is the object visitText/the direct Gemini walk reads fields on.
+function collectRecallResults(rows, proto) {
+  const results = [];
   for (let i = 0; i < (rows || []).length; i++) {
     const row = rows[i];
     if (!row || typeof row !== "object") continue;
-    const ids = [];
     if (proto === "anthropic") {
       if (row.role !== "user" || !Array.isArray(row.content)) continue;
-      for (const b of row.content) if (b && b.type === "tool_result") ids.push(b.tool_use_id);
+      for (const b of row.content) {
+        if (!b || typeof b !== "object" || b.type !== "tool_result") continue;
+        results.push({ row: i, id: callIdOf(b.tool_use_id), owner: b });
+      }
     } else if (proto === "chat") {
-      // Both spellings of a chat result row pair the same way: `role:"tool"` names its call in
-      // tool_call_id, the legacy `role:"function"` result in name (see isChatResultRow).
       if (!isChatResultRow(row)) continue;
-      if (typeof row.tool_call_id === "string") ids.push(row.tool_call_id);
-      else if (typeof row.name === "string") ids.push(row.name);
+      const id = row.role === "tool" ? callIdOf(row.tool_call_id) : null;
+      results.push({ row: i, id, owner: row });
     } else if (proto === "responses") {
       if (row.type !== "function_call_output" && row.type !== "custom_tool_call_output") continue;
-      if (typeof row.call_id === "string") ids.push(row.call_id);
+      results.push({ row: i, id: callIdOf(row.call_id), owner: row });
     } else if (proto === "gemini") {
       if (!Array.isArray(row.parts)) continue;
-      const hasFn = row.parts.some((p) => p && typeof p === "object"
-        && (p.functionResponse != null || p.function_response != null));
-      if (!hasFn) continue;
-      ids.push(undefined);
-    } else continue;
-    for (const id of ids) {
-      const entry = (id !== undefined && callsById.has(id)) ? callsById.get(id) : callOrder[positional++];
-      if (entry) byRow.set(i, entry);
+      for (const p of row.parts) {
+        if (!p || typeof p !== "object") continue;
+        const fr = p.functionResponse != null ? p.functionResponse : p.function_response;
+        if (!fr || typeof fr !== "object") continue;
+        results.push({ row: i, id: callIdOf(fr.id), owner: fr.response });
+      }
     }
+  }
+  return results;
+}
+
+// Pair calls to results with the same cursor algorithm as squeeze.inputs.js pairCalls: explicit
+// ids first (next unused result strictly after the call row), id-less results positionally. This
+// keeps the enumerator's hints identical to the call whose input inputPrune may rewrite, even when
+// several calls/results share one row.
+function pairCallResults(calls, results) {
+  const byId = new Map();
+  const idless = [];
+  for (const r of results) {
+    r.call = null;
+    if (r.id != null) {
+      let arr = byId.get(r.id);
+      if (!arr) byId.set(r.id, (arr = []));
+      arr.push(r);
+    } else idless.push(r);
+  }
+  const cursor = new Map();
+  let idlessPtr = 0;
+  for (const call of calls) {
+    call.result = null;
+    if (call.id != null) {
+      const arr = byId.get(call.id);
+      if (!arr) continue;
+      let i = cursor.get(call.id) || 0;
+      while (i < arr.length && arr[i].row <= call.row) i++;
+      if (i < arr.length) { call.result = arr[i]; arr[i].call = call; i++; }
+      cursor.set(call.id, i);
+    } else {
+      while (idlessPtr < idless.length && idless[idlessPtr].row <= call.row) idlessPtr++;
+      if (idlessPtr < idless.length) {
+        call.result = idless[idlessPtr];
+        idless[idlessPtr].call = call;
+        idlessPtr++;
+      }
+    }
+  }
+}
+
+function collectRecallPairing(rows, proto) {
+  const calls = collectRecallCalls(rows, proto);
+  const results = collectRecallResults(rows, proto);
+  pairCallResults(calls, results);
+  const hintByOwner = new Map(); // owner object -> paired call
+  const bind = (obj, call) => {
+    if (obj && typeof obj === "object" && call && !hintByOwner.has(obj)) hintByOwner.set(obj, call);
+  };
+  for (const r of results) {
+    if (!r.call || !r.owner || typeof r.owner !== "object") continue;
+    bind(r.owner, r.call);
+    if (proto === "anthropic" && Array.isArray(r.owner.content)) {
+      for (const p of r.owner.content) bind(p, r.call);
+    } else if (proto === "responses" && Array.isArray(r.owner.output)) {
+      for (const p of r.owner.output) bind(p, r.call);
+    }
+  }
+  const byRow = new Map();
+  for (const r of results) if (r.call) byRow.set(r.row, r.call);
+  return { calls, results, byRow, hintByOwner };
+}
+
+// Pair tool results with their calls (id match, positional fallback). Returns Map<rowIndex,
+// {name, args}> for row-level consumers. Exported for squeeze.stale.js: prune scoring pairs
+// candidates with their calls so the entity for a result row agrees with its recall label.
+export function pairToolCalls(rows, proto) {
+  const byRow = new Map();
+  for (const [row, call] of collectRecallPairing(rows, proto).byRow) {
+    byRow.set(row, { name: call.name, args: call.args });
   }
   return byRow;
 }
@@ -323,6 +396,7 @@ export function collectRecallEntries(body, proto, options) {
 // log?" is answered by the enumerator itself, never by a second rule that could drift from it.
 function collectEntries(body, proto, options) {
   const opts = resolveRecallOptions(options && options.recall);
+  const lazyLabels = !!(options && options.lazyLabels === true);
   const rows = rowsOf(body, proto);
   const entries = [];
   const rejected = [];
@@ -337,6 +411,15 @@ function collectEntries(body, proto, options) {
   const seen = new Set();
   const seenFields = new Map(); // obj -> Set<key>: the Gemini direct walk can re-emit a field visitText already covered
   const push = (obj, key, text, hint, jsonParsed, row) => {
+    // Identity dedup must happen before any short/budget/marker rejection or charge: the Gemini
+    // direct walk re-sees fields visitText already covered, and a duplicate must cost no budget
+    // and must not turn an otherwise coverable row into a budget rejection.
+    if (obj && key != null) {
+      let keys = seenFields.get(obj);
+      if (!keys) { keys = new Set(); seenFields.set(obj, keys); }
+      if (keys.has(key)) return; // the same field seen twice in one walk: not a failure
+      keys.add(key);
+    }
     if (typeof text !== "string") return;
     if (text.length < opts.minLogChars) { reject(row, "short"); return; }
     if (budget <= 0) { reject(row, "budget"); return; }
@@ -347,13 +430,8 @@ function collectEntries(body, proto, options) {
     // the preflight instead); a pruned field is equally not an original.
     if (text.includes("[history pruned:")) { reject(row, "marker"); return; }
     if (text.includes("[recall:")) { reject(row, "marker"); return; }
-    if (obj && key != null) {
-      let keys = seenFields.get(obj);
-      if (!keys) { keys = new Set(); seenFields.set(obj, keys); }
-      if (keys.has(key)) return; // the same field seen twice in one walk: not a failure
-      keys.add(key);
-    }
-    entries.push({
+    const facet = facetFor(hint);
+    const entry = {
       obj: jsonParsed ? null : obj,
       key: jsonParsed ? null : key,
       row,
@@ -362,21 +440,43 @@ function collectEntries(body, proto, options) {
       path: hint.path,
       command: hint.command,
       error: hint.error,
-      label: labelFor({ text, tool: hint.tool, path: hint.path, command: hint.command, error: hint.error }),
-    });
+    };
+    if (lazyLabels) {
+      // Keep the facet/hint and defer the O(text) cyrb53 hash until a caller actually asks
+      // for the full label (token emission, slim proof, log write). The getter keeps the
+      // entry shape compatible for callers that read `.label` directly.
+      entry.facet = facet;
+      entry.lazy = true;
+      Object.defineProperty(entry, "label", {
+        enumerable: true,
+        configurable: true,
+        get() {
+          const label = facet + "#" + hashText(text);
+          Object.defineProperty(entry, "label", { value: label, enumerable: true, writable: true, configurable: true });
+          return label;
+        },
+      });
+    } else {
+      entry.label = facet + "#" + hashText(text);
+    }
+    entries.push(entry);
   };
 
-  // 1) Tool-result text fields, paired with their call for the facet hint.
-  const byRow = pairToolCalls(rows, proto);
+  // 1) Tool-result text fields, paired per owner (tool_result block / functionResponse part /
+  // row) with the call that produced it for the facet hint.
+  const pairing = collectRecallPairing(rows, proto);
+  const { calls, byRow, hintByOwner } = pairing;
+  const hintForOwner = (owner, row) => {
+    const call = hintByOwner.get(owner) || byRow.get(row);
+    return hintFromArgs(call && call.name, call && call.args);
+  };
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
     if (!row || typeof row !== "object" || seen.has(row)) continue;
     seen.add(row);
-    const call = byRow.get(i);
-    const hint = hintFromArgs(call && call.name, call && call.args);
     visitText(row, proto, { left: Math.max(1, budget) }, (obj, key, isTool) => {
       if (!isTool) return;
-      push(obj, key, obj[key], hint, false, i);
+      push(obj, key, obj[key], hintForOwner(obj, i), false, i);
     });
     // Gemini function responses carry arbitrary string fields; visitText only visits a single
     // "text" key, so walk them directly here (mirrors cutGeminiFunctionResponse).
@@ -388,6 +488,7 @@ function collectEntries(body, proto, options) {
         // Same failure rule as visitText above: a failed envelope is never logged, so a row that
         // carries one is text the log does not hold (spanRecallCoverage then refuses it).
         if (geminiEnvelopeFailed(fr.response)) continue;
+        const hint = hintForOwner(fr.response, i);
         for (const k of Object.keys(fr.response)) {
           if (typeof fr.response[k] === "string") push(fr.response, k, fr.response[k], hint, false, i);
         }
@@ -395,11 +496,20 @@ function collectEntries(body, proto, options) {
     }
   }
 
-  // 2) Long string leaves of tool-call arguments (inputPrune targets). JSON-string arguments
+  // 2) Tool-call inputs (inputPrune targets). Enumerate EVERY call, not only calls present in a
+  // row-level pairing map, so parallel calls in one row are all recoverable. JSON-string arguments
   // are parsed with the same parser the middleware uses (parseToolInput), so leaves agree.
-  for (const [, call] of byRow) {
+  // Responses custom_tool_call.input is freeform: inputPrune replaces the whole string even when
+  // it parses as JSON, so log the whole string under the same tool facet for an exact token proof.
+  for (const call of calls) {
     if (!call) continue;
     const hint = hintFromArgs(call.name, call.args);
+    if (call.freeform && typeof call.args === "string") {
+      if (call.args.length >= opts.minLogChars) {
+        push(null, null, call.args, hint, true); // whole freeform payload
+      }
+      continue;
+    }
     let args = call.args;
     let jsonParsed = false;
     if (typeof args === "string") {
@@ -470,37 +580,131 @@ function rowCarriesToolText(row, proto) {
   return false;
 }
 
-// Map<obj, Map<key, label>> for the middleware stages: a stage that replaces body field
-// (obj, key) looks up the label the hook logged for that exact field.
-export function buildRecallMap(entries) {
-  const map = new Map();
-  for (const e of entries || []) {
-    if (!e.obj || e.key == null) continue;
-    let inner = map.get(e.obj);
-    if (!inner) { inner = new Map(); map.set(e.obj, inner); }
-    if (!inner.has(e.key)) inner.set(e.key, e.label);
+// Proof index attached to a recall map: inline-fallback tokens (JSON-string arguments and whole
+// freeform inputs, whose parsed objects are fresh identities) may only be emitted when the exact
+// label/hash is present in the current recall enumeration entries. Lazy entries stay unhashed
+// here; the lookup compares facet + text and hashes only when a token is actually requested.
+const RECALL_INLINE_PROOF = Symbol("recallInlineProof");
+
+function facetFromLabel(label) {
+  if (typeof label !== "string") return null;
+  const i = label.lastIndexOf("#");
+  return i > 0 ? label.slice(0, i) : null;
+}
+
+function addProofRecord(proof, facet, text, record) {
+  let byLength = proof.byFacet.get(facet);
+  if (!byLength) { byLength = new Map(); proof.byFacet.set(facet, byLength); }
+  let list = byLength.get(text.length);
+  if (!list) { list = []; byLength.set(text.length, list); }
+  list.push(record);
+}
+
+function hasInlineProof(map, label, facet, text) {
+  const proof = map && map[RECALL_INLINE_PROOF];
+  if (!proof) return false;
+  if (proof.labels.has(label)) return true;
+  const byLength = proof.byFacet.get(facet);
+  if (!byLength) return false;
+  const list = byLength.get(text.length);
+  if (!list) return false;
+  for (const record of list) {
+    if (record.text !== text || record.facet !== facet) continue;
+    if (typeof record.label === "string") {
+      if (record.label === label) return true;
+    } else {
+      // Lazy descriptor: facet + exact text determine the same label the caller just computed.
+      record.label = label;
+      return true;
+    }
   }
+  return false;
+}
+
+// Map<obj, Map<key, label | lazy label descriptor>> for the middleware stages: a stage that
+// replaces body field (obj, key) looks up the label the hook logged for that exact field.
+// Lazy entries (from the middleware's `lazyLabels` pre-pass) store facet + text and only hash
+// when the full label is actually requested; eager entries keep the historical string value.
+export function buildRecallMap(entries, options) {
+  const keepLazy = !!(options && options.lazyLabels === true);
+  const map = new Map();
+  const proof = { byFacet: new Map(), labels: new Set() };
+  for (const e of entries || []) {
+    if (!e || typeof e !== "object") continue;
+    const lazyRecord = typeof e.facet === "string" && typeof e.text === "string";
+    if (e.obj && e.key != null) {
+      let inner = map.get(e.obj);
+      if (!inner) { inner = new Map(); map.set(e.obj, inner); }
+      if (!inner.has(e.key)) {
+        if (keepLazy && e.lazy === true && lazyRecord) {
+          inner.set(e.key, { facet: e.facet, text: e.text, label: null });
+        } else {
+          inner.set(e.key, e.label);
+        }
+      }
+    }
+    if (typeof e.text === "string") {
+      if (e.lazy === true && lazyRecord) {
+        addProofRecord(proof, e.facet, e.text, { facet: e.facet, text: e.text, label: null });
+      } else if (typeof e.label === "string") {
+        const facet = facetFromLabel(e.label);
+        if (facet) addProofRecord(proof, facet, e.text, { facet, text: e.text, label: e.label });
+        proof.labels.add(e.label);
+      }
+    } else if (typeof e.label === "string") {
+      proof.labels.add(e.label);
+    }
+  }
+  Object.defineProperty(map, RECALL_INLINE_PROOF, { value: proof, enumerable: false, configurable: false });
   return map;
 }
 
 export function recallLabelFor(map, obj, key) {
   if (!map || !obj || key == null) return null;
   const inner = map.get(obj);
-  return inner ? inner.get(key) || null : null;
+  if (!inner) return null;
+  const value = inner.get(key);
+  if (typeof value === "string") return value || null;
+  if (!value || typeof value !== "object") return null;
+  if (typeof value.label === "string") return value.label || null;
+  if (typeof value.facet === "string" && typeof value.text === "string") {
+    const label = value.facet + "#" + hashText(value.text);
+    value.label = label;
+    return label;
+  }
+  return null;
+}
+
+// The facet part of a stored label (`facet#hash`): entity ordering and similar consumers need
+// only the facet, never the O(text) content hash. Works for eager string labels and lazy entries.
+export function recallFacetFor(map, obj, key) {
+  if (!map || !obj || key == null) return null;
+  const inner = map.get(obj);
+  if (!inner) return null;
+  const value = inner.get(key);
+  if (typeof value === "string") {
+    const i = value.lastIndexOf("#");
+    return i > 0 ? value.slice(0, i) : null;
+  }
+  if (value && typeof value === "object" && typeof value.facet === "string") return value.facet;
+  return null;
 }
 
 // The token for the stub that replaces field (obj, key): the label the hook logged for that
 // exact field, looked up in the pre-pass map. On a miss there is no token — the field was not
-// logged (too small, over the scan budget, or recall off), so a token would dangle. Exception:
-// JSON-string arguments are re-parsed into fresh objects by both the hook and the middleware,
-// so they miss the map by construction; their hook label is tool-faceted, so an inline
-// tool-only label agrees with the log (hint.inlineFallback).
+// logged (too small, over the scan budget, or recall off), so a token would dangle. JSON-string
+// arguments and freeform inputs are re-parsed/replaced as fresh identities, so they cannot hit
+// the object map by construction; their inline tool-only label is emitted ONLY when the exact
+// label/hash is proven present in the current recall enumeration entries (and the map exists,
+// which itself proves recall is enabled). Otherwise no token: fail closed, never dangle.
 export function recallTokenForField(map, obj, key, text, hint) {
   if (typeof text !== "string" || !text) return null;
   const label = recallLabelFor(map, obj, key);
   if (label) return recallToken(label);
   if (hint && hint.inlineFallback && typeof hint.tool === "string" && hint.tool) {
-    return recallToken(labelFor({ text, tool: hint.tool }));
+    const facet = facetFor({ tool: hint.tool });
+    const expected = facet + "#" + hashText(text);
+    if (hasInlineProof(map, expected, facet, text)) return recallToken(expected);
   }
   return null;
 }

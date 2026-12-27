@@ -136,7 +136,7 @@
 // Pure JS, no dependencies; importable from moejs, Bun and Node.
 
 import { cutText, turnStart } from "./squeeze.history.js";
-import { recallLabelFor } from "./squeeze.recall.js";
+import { recallFacetFor, recallLabelFor } from "./squeeze.recall.js";
 import { isProseError, visitText } from "./squeeze.text.js";
 
 // Default floor: a result must be at least this long (UTF-16 code units) to be
@@ -202,7 +202,7 @@ export function resolveSlimOptions(raw, fallbackHeadChars) {
 // re-read: the model has already seen that exact original in full. Built from
 // the pristine body, before the first mutation; labels come from the pre-pass
 // recall map, so they survive later in-place rewrites of the history fields.
-export function buildHistoryLabels(rows, proto, recallMap) {
+export function buildHistoryLabels(rows, proto, recallMap, allowedFacets) {
   const labels = new Set();
   if (!Array.isArray(rows) || !recallMap) return labels;
   const start = turnStart(rows, proto);
@@ -211,11 +211,26 @@ export function buildHistoryLabels(rows, proto, recallMap) {
   for (let i = 0; i < start; i++) {
     visitText(rows[i], proto, steps, (obj, key, tool) => {
       if (!tool) return;
+      // Only visitText-visible fields are history labels (the Gemini recall enumerator's extra
+      // response keys are not visited by visitText and must not leak in here). When the caller
+      // knows which facets the current row can slim, other facets skip the content hash too.
+      if (allowedFacets) {
+        const facet = recallFacetFor(recallMap, obj, key);
+        if (facet === null || !allowedFacets.has(facet)) return;
+      }
       const label = recallLabelFor(recallMap, obj, key);
       if (label) labels.add(label);
     });
   }
   return labels;
+}
+
+// Cheap shape predicate for a current-turn slim candidate: large enough, not an
+// error, and not already a cut stub. Callers can use this before resolving a
+// lazy recall label so fields that can never slim never pay the content hash.
+export function isSlimTextCandidate(text, minChars) {
+  return typeof text === "string" && text.length >= minChars
+    && !isProseError(text) && !PLACEHOLDER_RE.test(text);
 }
 
 // Whether a current-turn field may be slimmed on arrival: large enough, a

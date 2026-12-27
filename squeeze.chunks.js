@@ -16,27 +16,35 @@ const PROBE_BYTES = 2048;
 // Same reserved marker families as the independent A verifier (textlib.hasRewriteMarker).
 // A literal that looks like any of them could be misread as a rewrite, an expanded image
 // payload or a truncation, so a field carrying one is never used or rewritten by F.
-const MARKERS = [
-  /\[identical to [^\n]*?, \d+ chars omitted\]/,
-  /\[(?:leading|trailing) \d+ chars repeated from [^\n]*?, omitted\]/,
-  /\[\.\.\. [^\n]*?lines omitted\]/,
-  /\[…[^\n]*?已省略 \d+ 行\]/,
-  /\[与(?:前文重复的[前末] \d+ 字符已省略，见[^\n]*?|[^\n]*?完全重复，已省略 \d+ 字符)\]/,
-  /\.\.\.\[(?:truncated\b|\d+ more chars still omitted)/,
-  /…\[已截断/,
-  /\[(?:duplicate image omitted|historical image omitted|重复图片，已省略|历史图片，已省略)\]/,
-  /\[\d+(?:\.\d+)? MB image left out here: [^\]\r\n]*\]/,
-  /\[stale snapshot: \d+ chars of "[^"\r\n]*" superseded by message \d+ text \d+\]/,
-  // Tool-aware structured distillation (0.5.0 AC3): an omission marker written by
-  // squeeze.structured.js. A field carrying one is never used or rewritten by the chunks search.
-  /\.\.\.\[structured trim:/,
-  /\[input pruned: [^\n]*?\]/,
-];
+// Every family requires a literal "[", so hasRewriteMarker gates on indexOf("[") before testing;
+// the families are merged into one alternation so a marker-free field costs one regex scan (and
+// an ASCII field without "[" costs a single native substring scan).
+const MARKER_RE = /\[identical to [^\n]*?, \d+ chars omitted\]|\[(?:leading|trailing) \d+ chars repeated from [^\n]*?, omitted\]|\[\.\.\. [^\n]*?lines omitted\]|\[\.\.\. [^\n]*?chars \d+-\d+ unchanged, \d+ chars omitted\]|\[…[^\n]*?已省略 \d+ 行\]|\[与(?:前文重复的[前末] \d+ 字符已省略，见[^\n]*?|[^\n]*?完全重复，已省略 \d+ 字符)\]|\.\.\.\[(?:truncated\b|\d+ more chars still omitted)|…\[已截断|\[(?:duplicate image omitted|historical image omitted|重复图片，已省略|历史图片，已省略)\]|\[\d+(?:\.\d+)? MB image left out here: [^\]\r\n]*\]|\[stale snapshot: \d+ chars of "[^"\r\n]*" superseded by message \d+ text \d+\]|\.\.\.\[structured trim:|\[input pruned: [^\n]*?\]/;
 // Search the whole field. This runs only at index-build time (or once per rewritten target),
 // always after the field's characters were charged against a budget, so total work is bounded.
 export function hasRewriteMarker(text) {
-  for (const re of MARKERS) if (re.test(text)) return true;
-  return false;
+  if (text.indexOf("[") === -1) return false;
+  return MARKER_RE.test(text);
+}
+
+// Bounded stable windows for single-line / one-newline fields (L < 3). The probe path
+// needs some newline-free anchor points; eight overlapping-ish windows cover the whole
+// field up to MAX_PROBES * PROBE_BYTES chars, centered first so a preserved middle block is
+// tried before paying to read sources on less likely edge windows.
+export function singleLineWindows(text) {
+  const n = text.length;
+  if (n < 256) return [];
+  const width = Math.min(PROBE_BYTES, Math.max(64, Math.ceil(n / MAX_PROBES)));
+  const span = Math.max(0, n - width);
+  if (span === 0) return [{ start: 0, probe: text }];
+  const even = [];
+  for (let j = 0; j < MAX_PROBES; j++) even.push(Math.round(j * span / (MAX_PROBES - 1)));
+  const mid = (MAX_PROBES - 1) / 2;
+  const order = Array.from({ length: MAX_PROBES }, (_, j) => j)
+    .sort((a, b) => Math.abs(a - mid) - Math.abs(b - mid) || a - b);
+  const starts = [];
+  for (const j of order) if (!starts.includes(even[j])) starts.push(even[j]);
+  return starts.map((start) => ({ start, probe: text.slice(start, start + width) }));
 }
 
 // Numeric lookup keys keep engine-internal string comparisons out of F's match
@@ -88,7 +96,12 @@ export class ChunkSearch {
     return true;
   }
   remember(entry) {
-    if (entry.text.length >= 256 && entry.text.length <= FIELD && this.take("fields", 1)) this.sources.push(entry);
+    if (this.stopped || entry.text.length < 256 || entry.text.length > FIELD) return;
+    // Reaching the field capacity only stops admitting further sources; it is not a
+    // search failure, so existing sources remain searchable and `stopped` stays null.
+    if (this.used.fields >= this.max.fields) return;
+    this.used.fields++;
+    this.sources.push(entry);
   }
   // QUERY-FIRST prototype: do not build a cold block index. Instead, take a few deterministic
   // full-line probes from the current text and run native literal indexOf against history fields,
@@ -113,7 +126,41 @@ export class ChunkSearch {
     const starts = [0];
     for (let i = text.indexOf("\n"); i !== -1 && starts.length <= 4096; i = text.indexOf("\n", i + 1)) starts.push(i + 1);
     const L = starts.length;
-    if (L < 3) return [];
+    const candidates = new Map(); // entry -> hit count
+    // Bounded query-first fallback: charge only sources this request can afford; skip an
+    // unaffordable source and keep looking at later sources instead of poisoning the whole
+    // search with a global stop. Lookups that cannot be paid stop the scan cleanly; if a
+    // candidate was already found, its verification may still use the remaining budgets.
+    const scanSources = (probe) => {
+      for (const entry of this.sources) {
+        if (tried.has(entry) || candidates.has(entry) || entry.text.length > FIELD) continue;
+        if (this.used.index + entry.text.length > this.max.index) continue; // skip, never overrun
+        if (this.used.lookups >= this.max.lookups) {
+          if (candidates.size === 0) this.take("lookups", 1); // preserve fail-closed stop contract
+          return false;
+        }
+        if (!this.take("lookups", 1)) return false;
+        if (!this.take("index", entry.text.length)) return false; // charge BEFORE indexOf
+        if (entry.text.indexOf(probe) >= 0) candidates.set(entry, (candidates.get(entry) || 0) + 1);
+      }
+      return true;
+    };
+    if (L < 3) {
+      // Single-line / one-newline fields: bounded stable windows from head/mid/tail instead
+      // of line starts. Same charging, candidate-only contract; choose() still verifies with
+      // an exact diff and applies the marker/byte gates. Short and marker fields stay inert.
+      if (text.length < 256 || hasRewriteMarker(text)) return [];
+      for (const { probe } of singleLineWindows(text)) {
+        if (this.used.probes >= this.max.probes) {
+          if (candidates.size === 0) this.take("probes", 1);
+          break;
+        }
+        if (!this.take("probes", 1)) break;
+        if (probe.length < 24) continue;
+        if (!scanSources(probe)) break;
+      }
+      return candidates;
+    }
     const need = Math.min(PROBE_LINES, L);
     // Central-first spread of probe start positions: the middle of a shifted body is most likely to
     // be preserved, so try it first; then quarter points, etc. Deterministic.
@@ -124,9 +171,12 @@ export class ChunkSearch {
       const off = j === 0 ? 0 : (j % 2 ? Math.ceil(j / 2) : -Math.ceil(j / 2)) * (span + 1) / (MAX_PROBES);
       centers.push(Math.max(0, Math.min(span, Math.round(mid + off))));
     }
-    const candidates = new Map(); // entry -> hit count
     for (const st of centers) {
       if (this.stopped) break;
+      if (this.used.probes >= this.max.probes) {
+        if (candidates.size === 0) this.take("probes", 1);
+        break;
+      }
       if (!this.take("probes", 1)) break;
       // Build the probe: `need` contiguous full lines, capped at PROBE_BYTES, ending at a line end.
       let end = st + need < L ? starts[st + need] : text.length;
@@ -134,12 +184,7 @@ export class ChunkSearch {
       let probe = text.slice(starts[st], end);
       if (!probe.endsWith("\n")) { const k = probe.lastIndexOf("\n"); if (k < 0) continue; probe = probe.slice(0, k + 1); }
       if (probe.length < 24) continue;
-      for (const entry of this.sources) {
-        if (tried.has(entry) || candidates.has(entry) || entry.text.length > FIELD) continue;
-        if (!this.take("lookups", 1)) return candidates;
-        if (!this.take("index", entry.text.length)) return candidates; // charge BEFORE indexOf
-        if (entry.text.indexOf(probe) >= 0) candidates.set(entry, (candidates.get(entry) || 0) + 1);
-      }
+      if (!scanSources(probe)) break;
     }
     if (candidates.size === 0 && entityKey && !this.stopped) {
       // Same-entity 3-line probes. Only sources carrying this entity are
@@ -189,7 +234,9 @@ export class ChunkSearch {
       // Per-candidate local proof only when the caller supplied proofOut (F path); legacy => null, no alloc.
       const candProof = proofOut ? {} : null;
       const out = diff(text, entry, this, candProof);
-      if (this.stopped) return null;
+      // A budget stop inside this candidate's diff makes only this candidate unusable;
+      // a previously verified best (if any) is kept, otherwise we fall back below.
+      if (this.stopped) break;
       // A candidate is accepted only if byte-shorter. The ONLY shortcut (F-internal via
       // precheckedAgainstText) is the FIRST candidate when multiHunk reported a LOCAL strict proof
       // (candProof && candProof.proven && candProof.out === out). Everything else compares exactly.
@@ -197,11 +244,10 @@ export class ChunkSearch {
         && candProof.proven === true && candProof.out === out;
       if (out !== null && (reuseLocalProof ? true : shorter(out, best ?? floor))) { best = out; bestProof = candProof; }
     }
-    // Fallback contract: if ANY per-request cap was spent mid-search (attempts/slots/compare after a
-    // `best` was already found, or a candidate's scan), the search is incomplete — do NOT ship the
-    // partial best. Return null so the caller keeps the verified 0.3.1 result. Exhaustion is
-    // deterministic (complete-or-fallback), never a budget-dependent subset.
-    if (this.stopped) return null; // incomplete -> whole-field fallback; proof NOT delivered
+    // Budget contract: a verified `best` is never discarded just because extending the
+    // search to further candidates would exceed a per-request cap. Once a cap is spent,
+    // extension stops (above) and the already-verified best is returned; when no candidate
+    // was verified before the cap, `best` is null and the caller keeps the 0.3.1 result.
     if (best !== null) {
       this.accepted++;
       // deliver ONLY the winning candidate's local proof, and only when the compared string IS this best

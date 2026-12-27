@@ -66,6 +66,15 @@ function metaOf(metaPath) {
   try { return JSON.parse(fs.readFileSync(metaPath, "utf8")); } catch { return null; }
 }
 
+// Check one record using the same completeness rule as listRecords: matching metadata and the
+// verbatim text file must both still exist. Append callers only need this for hashes touched by
+// the current request, so this avoids a second full directory scan after eviction.
+function recordAvailable(root, hash) {
+  const { meta, text } = recordPaths(root, hash);
+  const m = metaOf(meta);
+  return !!(m && m.hash === hash && fs.existsSync(text));
+}
+
 // List record metas, newest first. Corrupt/orphan files are ignored (a missing .json means the
 // record never committed; a missing .txt means a half-evicted record).
 export function listRecords(root, opts = {}) {
@@ -145,12 +154,16 @@ export function evictRecords(root, options) {
 // {appended, skipped, bytes, evicted}. `session` is optional context recorded in the meta.
 export function appendEntries(root, entries, options, session) {
   const opts = resolveRecallOptions(options);
+  const verifyHashes = !!(options && options.verifyHashes === true);
+  const touched = verifyHashes ? new Set() : null;
   const result = { appended: 0, skipped: 0, bytes: 0, evicted: 0, freedBytes: 0 };
+  if (verifyHashes) result.availableHashes = [];
   if (!Array.isArray(entries) || !entries.length) return result;
   ensureDir(root);
   for (const e of entries) {
     if (!e || typeof e.text !== "string" || !e.text || typeof e.label !== "string") { result.skipped++; continue; }
     const hash = recallHashOf(e.label) || hashText(e.text);
+    touched?.add(hash);
     const { meta, text } = recordPaths(root, hash);
     if (fs.existsSync(meta) && fs.existsSync(text)) { result.skipped++; continue; }
     const bytes = Buffer.byteLength(e.text, "utf8");
@@ -182,6 +195,9 @@ export function appendEntries(root, entries, options, session) {
     const ev = evictRecords(root, opts);
     result.evicted = ev.evicted;
     result.freedBytes = ev.freedBytes;
+  }
+  if (verifyHashes) {
+    for (const hash of touched) if (recordAvailable(root, hash)) result.availableHashes.push(hash);
   }
   return result;
 }

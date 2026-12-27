@@ -1,4 +1,13 @@
 // Synchronous ESM shared by moejs and the hook. Input is a protocol JSON tree.
+// Shared write gate for every mutating stage: no callback means the API is invoked directly
+// (backward-compatible, write allowed). A callback has explicit success/failure semantics —
+// returning false or throwing vetoes the write (fail-closed) so no stage can mutate a body
+// before its transaction snapshot succeeded.
+export function allowWrite(beforeWrite) {
+  if (beforeWrite === undefined || beforeWrite === null) return true;
+  if (typeof beforeWrite !== "function") return false;
+  try { return beforeWrite() !== false; } catch { return false; }
+}
 const DEFAULT_SCAN = 8 * 1024 * 1024;
 const MAX_CHARS = 32 * 1024 * 1024;
 const MAX_NODES = 4096;
@@ -153,14 +162,101 @@ function base64OK(data) {
   return /^[A-Za-z0-9+/]+={0,2}$/.test(data);
 }
 
+// Request-scoped content facts for one base64 payload. The descriptor holds only what the
+// planner can derive from the bytes themselves (validity, canonical key, decoded byte estimate),
+// never a recipe or a decoded Buffer. A cache hit never changes any caller's budget charge; the
+// walk/isInlineOrigin charges happen before and independently of describeBase64().
+const DESCRIPTOR_CACHE_MAX_ENTRIES = 256;
+const DESCRIPTOR_CACHE_MAX_CHARS = 8 * 1024 * 1024;
+export function createImageDescriptorCache(options) {
+  const opts = record(options) ? options : {};
+  const maxEntries = Number.isSafeInteger(opts.maxEntries) && opts.maxEntries >= 0
+    ? opts.maxEntries : DESCRIPTOR_CACHE_MAX_ENTRIES;
+  const maxChars = Number.isSafeInteger(opts.maxChars) && opts.maxChars >= 0
+    ? opts.maxChars
+    : Number.isSafeInteger(opts.maxBytes) && opts.maxBytes >= 0
+      ? opts.maxBytes : DESCRIPTOR_CACHE_MAX_CHARS;
+  const map = new Map();
+  let chars = 0;
+  const stats = { hits: 0, misses: 0, sets: 0, evictions: 0 };
+  const chargeOf = (data, desc) => data.length
+    + (desc && typeof desc.canonicalKey === "string" && desc.canonicalKey !== data
+      ? desc.canonicalKey.length : 0) + 32;
+  return {
+    get(data) {
+      const entry = map.get(data);
+      if (!entry) {
+        stats.misses++;
+        return undefined;
+      }
+      // Refresh recency so the bound is an LRU, not insertion order.
+      map.delete(data);
+      map.set(data, entry);
+      stats.hits++;
+      return entry.desc;
+    },
+    set(data, desc) {
+      if (typeof data !== "string" || !desc) return false;
+      if (map.has(data)) {
+        chars -= map.get(data).charge;
+        map.delete(data);
+      }
+      const charge = chargeOf(data, desc);
+      if (maxEntries === 0 || charge > maxChars) return false;
+      while (map.size >= maxEntries || chars + charge > maxChars) {
+        if (!map.size) return false;
+        const oldest = map.keys().next().value;
+        chars -= map.get(oldest).charge;
+        map.delete(oldest);
+        stats.evictions++;
+      }
+      map.set(data, { desc, charge });
+      chars += charge;
+      stats.sets++;
+      return true;
+    },
+    clear() {
+      map.clear();
+      chars = 0;
+    },
+    stats() {
+      return { ...stats, size: map.size, chars, maxEntries, maxChars };
+    }
+  };
+}
+
+function decodedBase64Bytes(data, ok) {
+  if (!ok) return 0;
+  const n = data.length;
+  const pad = n >= 2 && data.charCodeAt(n - 1) === 61
+    ? (data.charCodeAt(n - 2) === 61 ? 2 : 1) : 0;
+  return Math.floor(n * 3 / 4) - pad;
+}
+
+export function describeBase64(data, cache) {
+  if (cache && typeof cache.get === "function") {
+    const hit = cache.get(data);
+    if (hit !== undefined) return hit;
+  }
+  const ok = base64OK(data);
+  const descriptor = {
+    base64OK: ok,
+    canonicalKey: ok ? canonicalKey(data) : null,
+    bytes: decodedBase64Bytes(data, ok)
+  };
+  if (cache && typeof cache.set === "function") cache.set(data, descriptor);
+  return descriptor;
+}
+
 // A locator must resolve to an inline image that the planner could really use as an origin.
-export function isInlineOrigin(block, proto, spend) {
+export function isInlineOrigin(block, proto, spend, cache) {
   if (!record(block)) return false;
   const image = imageOf(block, proto);
   if (!image) return false;
   spend(2 * image.encoded.length + 1);
   const data = image.encoded.slice(image.start);
-  return base64OK(data) && canonicalKey(data) !== null;
+  const descriptor = describeBase64(data, cache);
+  return descriptor.base64OK && descriptor.canonicalKey !== null;
 }
 
 function toolResultParts(block, depth, pruning) {
@@ -171,7 +267,7 @@ function toolResultParts(block, depth, pruning) {
   return block.content;
 }
 
-function walk(parts, proto, budget, visit, depth, errorResult, parentPath, pruning) {
+function walk(parts, proto, budget, visit, depth, errorResult, parentPath, pruning, cache) {
   for (let i = 0; i < parts.length && budget.nodes > 0 && budget.chars > 0; i++) {
     budget.nodes--;
     const block = parts[i];
@@ -179,7 +275,7 @@ function walk(parts, proto, budget, visit, depth, errorResult, parentPath, pruni
     if (proto === "anthropic" && block.type === "tool_result") {
       const nested = toolResultParts(block, depth, pruning);
       if (nested) walk(nested, proto, budget, visit, depth + 1, errorResult || block.is_error === true,
-        parentPath + (i + 1) + "/", pruning);
+        parentPath + (i + 1) + "/", pruning, cache);
       continue;
     }
     const image = imageOf(block, proto);
@@ -188,7 +284,10 @@ function walk(parts, proto, budget, visit, depth, errorResult, parentPath, pruni
     if (size === 0 || size > budget.chars) continue;
     budget.chars -= size; // Charge before slicing, validating or comparing the payload.
     const data = image.start ? image.encoded.slice(image.start) : image.encoded;
-    if (base64OK(data)) visit(parts, i, data, image.mime, image.detail, errorResult, parentPath + (i + 1));
+    const descriptor = describeBase64(data, cache);
+    if (descriptor.base64OK) {
+      visit(parts, i, data, image.mime, image.detail, errorResult, parentPath + (i + 1), descriptor);
+    }
   }
 }
 
@@ -396,7 +495,7 @@ function historyPolicy(body, items, proto, keep, chars, guard, state) {
 
 // Replace old inline images in place. A request carrying a cache breakpoint or an unknown repeat
 // locator is left intact. Recognized locators pin just their original, including across host stages.
-export function replaceHistoryImages(body, protocol, options, guard, state) {
+export function replaceHistoryImages(body, protocol, options, guard, state, beforeWrite, cache) {
   if (!record(body)) return 0;
   const keep = keepTurns(options, protocol);
   if (!keep) return 0;
@@ -426,8 +525,8 @@ export function replaceHistoryImages(body, protocol, options, guard, state) {
     // text (R2). A locator that resolved to a real image (possibly found in tool args) pins that
     // exact block so the planner does not omit the original it names (R3).
     if (guard && guard.textSourceRows.has(i)) continue;
-    walk(parts, protocol, budget, (blocks, j, data, _mime, _detail, _error, path) => {
-      if (pinned.has((i + 1) + ":" + path) || canonicalKey(data) === null) return;
+    walk(parts, protocol, budget, (blocks, j, data, _mime, _detail, _error, path, descriptor) => {
+      if (pinned.has((i + 1) + ":" + path) || descriptor.canonicalKey === null) return;
       if (guard && guard.imagePins.has(blocks[j])) return;
       const original = blocks[j];
       // One image block becomes one text block. walk() hands us the whole block, so the bridge
@@ -435,15 +534,17 @@ export function replaceHistoryImages(body, protocol, options, guard, state) {
       const value = historyPlaceholderText(options, protocol, data.length);
       const replacement = textBlock(original, protocol, value);
       if (!savesWireBytes(original, replacement, data.length)) return;
+      if (!allowWrite(beforeWrite)) return;
       blocks[j] = replacement;
       count++;
-    }, 0, false, "", true);
+    }, 0, false, "", true, cache);
   }
   return count;
 }
 
-function writableSlot(parts, i, proto, data, mime, detail, errorResult) {
+function writableSlot(parts, i, proto, data, mime, detail, errorResult, descriptor, cache) {
   let block = parts[i];
+  let canonical = descriptor ? descriptor.canonicalKey : canonicalKey(data);
   return {
     duplicate: false,
     kind: "compressed",
@@ -454,29 +555,34 @@ function writableSlot(parts, i, proto, data, mime, detail, errorResult) {
     data: () => data,
     mime: () => mime,
     detail: () => detail,
-    key: () => (block && parts[i] === block ? canonicalKey(data) : null),
-    omit() {
+    key: () => (block && parts[i] === block ? canonical : null),
+    omit(beforeWrite) {
       if (errorResult || !block || parts[i] !== block || !this.duplicate || !this.ref) return false;
       if (this.origin && this.origin.key() === null) return false;
       if (this.historyOrigin && !this.historyOrigin()) return false;
       const value = imagePlaceholder(this.ref);
       const replacement = textBlock(block, proto, value);
       if (!savesWireBytes(block, replacement, data.length)) return false;
+      if (!allowWrite(beforeWrite)) return false;
       parts[i] = replacement;
       block = data = mime = undefined;
       return true;
     },
-    put(nextData, nextMime) {
-      if (errorResult || !block || parts[i] !== block) return;
+    put(nextData, nextMime, beforeWrite) {
+      if (errorResult || !block || parts[i] !== block) return false;
+      if (!allowWrite(beforeWrite)) return false;
+      const nextDescriptor = describeBase64(nextData, cache);
+      canonical = nextDescriptor.base64OK ? nextDescriptor.canonicalKey : canonicalKey(nextData);
       block = withData(block, proto, nextData, nextMime);
       parts[i] = block;
       data = nextData;
       mime = nextMime;
+      return true;
     }
   };
 }
 
-export function planImages(body, protocol, options, state) {
+export function planImages(body, protocol, options, state, cache) {
   const slots = [];
   if (!record(body)) return slots;
   const items = itemsOf(body, protocol);
@@ -501,8 +607,8 @@ export function planImages(body, protocol, options, state) {
   const groups = new Map();
   const copies = [];
   let unmatched = 0;
-  walk(zone, protocol, { nodes: MAX_NODES, chars: MAX_CHARS }, (parts, i, data, mime, detail, errorResult, path) => {
-    const slot = writableSlot(parts, i, protocol, data, mime, detail, errorResult);
+  walk(zone, protocol, { nodes: MAX_NODES, chars: MAX_CHARS }, (parts, i, data, mime, detail, errorResult, path, descriptor) => {
+    const slot = writableSlot(parts, i, protocol, data, mime, detail, errorResult, descriptor, cache);
     slots.push(slot);
     if (!dedupe || errorResult) return;
     const canon = slot.key();
@@ -523,7 +629,7 @@ export function planImages(body, protocol, options, state) {
       unmatched--;
     }
     if (!fixed) copies.push([slot, match]);
-  }, 0, false, "");
+  }, 0, false, "", undefined, cache);
 
   // Search newest history first. Error results cannot supply a retained original, and neither
   // history nor unsupported blocks are writable. Stop scanning once all groups have an origin.
@@ -534,17 +640,17 @@ export function planImages(body, protocol, options, state) {
     if (policy && i < policy.end && historyParts(items[i], protocol)) continue;
     const history = partsOf(items[i], protocol, false);
     if (!Array.isArray(history)) continue;
-    walk(history, protocol, budget, (parts, j, data, mime, detail, errorResult, path) => {
+    walk(history, protocol, budget, (parts, j, data, mime, detail, errorResult, path, descriptor) => {
       if (errorResult) return;
       const group = groups.get(mime.toLowerCase() + "|" + detail);
       if (!group) return;
-      const match = group.get(canonicalKey(data));
+      const match = group.get(descriptor.canonicalKey);
       if (!match || match.fixed || match.historyRef) return;
       const original = parts[j];
       match.historyRef = "message " + (i + 1) + " content block " + path;
       match.historyOrigin = () => parts[j] === original;
       if (--unmatched === 0) budget.nodes = 0;
-    }, 0, false, "");
+    }, 0, false, "", undefined, cache);
   }
 
   for (const [slot, match] of copies) {
@@ -561,10 +667,10 @@ export function planImages(body, protocol, options, state) {
   return slots;
 }
 
-export function omitDuplicates(slots) {
+export function omitDuplicates(slots, beforeWrite) {
   let count = 0;
   for (const slot of slots) {
-    if (slot.duplicate && slot.omit()) count++;
+    if (slot.duplicate && slot.omit(beforeWrite)) count++;
   }
   return count;
 }

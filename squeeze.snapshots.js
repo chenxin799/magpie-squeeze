@@ -40,6 +40,7 @@
 //     pin — as head + recall token, with the full original in the append-only log — it is
 //     the whole original that stops being re-sent, not the evidence.
 import { signed, visitText, isProseError, geminiEnvelopeFailed } from "./squeeze.text.js";
+import { allowWrite } from "./squeeze.images.js";
 import { hasProtectedFields, isPinnedField } from "./squeeze.prune.js";
 import { hasRewriteMarker } from "./squeeze.chunks.js";
 import { recallLabelFor, recallTokenForField } from "./squeeze.recall.js";
@@ -404,7 +405,7 @@ function precedes(a, b, ordA, ordB) {
  * @param recallMap the middleware pre-pass label map (or null); used when guard is null
  * @returns how many fields were folded
  */
-export function foldSnapshots(body, proto, options, guard, recallMap) {
+export function foldSnapshots(body, proto, options, guard, recallMap, beforeWrite, reservedFields) {
   const o = record(options) ? options : {};
   // Default-on: only an explicit `false` disables it. A request that turned historyPrune off keeps
   // its history byte-identical unless snapshot folding was asked for by name.
@@ -430,6 +431,10 @@ export function foldSnapshots(body, proto, options, guard, recallMap) {
     if (signed(entry.obj) || hasProtectedFields(entry.obj)) continue;
     if (entry.item !== entry.obj && (signed(entry.item) || hasProtectedFields(entry.item))) continue;
     if (isPinnedField(guard, entry.obj, entry.key)) continue;
+    if (reservedFields && reservedFields.has(entry.obj)) {
+      const keys = reservedFields.get(entry.obj);
+      if (keys && keys.has(entry.key)) continue;
+    }
     if (guard && (guard.pinnedRows.has(entry.row) || guard.textSourceRows.has(entry.row))) continue;
     if (guard && Number.isInteger(guard.protectedThroughRow) && entry.row <= guard.protectedThroughRow) continue;
     if (entry.failed || failureEnvelope(entry.text) || isProseError(entry.text)) continue; // neither a snapshot nor a superseder
@@ -504,7 +509,10 @@ export function foldSnapshots(body, proto, options, guard, recallMap) {
     }
   }
 
-  for (const plan of plans) plan.entry.obj[plan.entry.key] = plan.marker;
+  if (plans.length) {
+    if (!allowWrite(beforeWrite)) return 0;
+    for (const plan of plans) plan.entry.obj[plan.entry.key] = plan.marker;
+  }
 
   // Pin the row each marker points at, so historyTrim and planPrune in this same request cannot
   // wipe out the snapshot the marker names. Only historical rows need this: the current turn is

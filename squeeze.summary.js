@@ -41,6 +41,7 @@
 // in moejs (the middleware is sync and never imports it).
 
 import { cloneBody, isChatResultRow, geminiEnvelopeFailed, signed, visitText } from "./squeeze.text.js";
+import { allowWrite } from "./squeeze.images.js";
 import { labelFor, resolveRecallOptions, spanRecallCoverage } from "./squeeze.recall.js";
 
 export const SUMMARY_MARKER = "[squeeze summary";
@@ -447,7 +448,7 @@ export function validateSummary(text, spanChars, opts) {
 // the same reason: its text is never in the recall log, so the splice would be a loss the
 // checkpoint header denies. selectSpan already stops there; this keeps the guard at the
 // write itself, whichever caller built the span.
-export function applySummary(body, proto, span, checkpoint) {
+export function applySummary(body, proto, span, checkpoint, beforeWrite) {
   const rows = rowsOf(body, proto);
   if (!rows || !span || !Number.isSafeInteger(span.start) || !Number.isSafeInteger(span.end)
     || span.start < 0 || span.end <= span.start || span.end > rows.length) return false;
@@ -456,6 +457,7 @@ export function applySummary(body, proto, span, checkpoint) {
     if (rowHasErrorResult(rows[i], proto)) return false;
   }
   if (!spanRecallCoverage(body, proto, { recall: true }, span).ok) return false;
+  if (!allowWrite(beforeWrite)) return false;
   rows.splice(span.start, span.end - span.start, checkpoint);
   return true;
 }
@@ -568,7 +570,7 @@ async function callWithTimeout(fn, promptBody, ms, parentSignal) {
 // The async entry: the Bun hook calls this before the middleware runs; replay calls it
 // with a stub summarizer for measurement. Never throws and never mutates `body` on any
 // failure path — the splice happens only after the summary has validated.
-export async function runSummarization(body, ctx) {
+export async function runSummarization(body, ctx, beforeWrite) {
   const fail = (reason, extra) => ({ applied: false, reason, ...(extra || {}) });
   try {
     if (!body || typeof body !== "object" || !ctx || typeof ctx !== "object") return fail("no-body");
@@ -612,7 +614,7 @@ export async function runSummarization(body, ctx) {
     if (!(checkpointBytes < removedBytes)) {
       return fail("not-shorter", { gates, span, detail: "wire" });
     }
-    if (!applySummary(body, ctx.protocol, span, checkpoint)) {
+    if (!applySummary(body, ctx.protocol, span, checkpoint, beforeWrite)) {
       return fail("apply-failed", { gates, span });
     }
     return {

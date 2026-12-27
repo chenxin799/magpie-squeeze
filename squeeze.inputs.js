@@ -33,7 +33,8 @@
 // Shared plain-text error check (squeeze.text.js): a result whose whole content IS an
 // error message ("Error: ENOENT…", "fatal: not a git repository") must never count as a
 // successful snapshot or as superseding evidence. See isProseError.
-import { signed, isProseError } from "./squeeze.text.js";
+import { signed, isProseError, geminiEnvelopeFailed } from "./squeeze.text.js";
+import { allowWrite } from "./squeeze.images.js";
 import { hasProtectedFields, isPinnedField } from "./squeeze.prune.js";
 import { hasRewriteMarker } from "./squeeze.chunks.js";
 import { recallTokenForField } from "./squeeze.recall.js";
@@ -191,6 +192,15 @@ function safeParseObject(text) {
   }
 }
 
+// Cache the original `hasRewriteMarker(JSON.stringify(call.payloadObj))` verdict per call so the
+// two strategies never stringify/scan the same payload twice. The scan scope stays the whole
+// payload object (not just the arguments string). A successful prune inserts a marker, so the
+// cached verdict flips to true exactly as a fresh scan of the mutated payload would.
+function payloadHasRewriteMarker(call) {
+  if (call.markerScan === undefined) call.markerScan = hasRewriteMarker(JSON.stringify(call.payloadObj));
+  return call.markerScan;
+}
+
 // 扁平 JSON 明确失败信号（用于 chat/responses 无显式错误位的结果）。
 function flatFailure(o) {
   if (!record(o)) return false;
@@ -320,7 +330,9 @@ function collectResults(proto, rows) {
           : record(p.function_response) ? p.function_response : null;
         if (!fr) continue;
         results.push({ row: i, id: typeof fr.id === "string" ? fr.id : null,
-          error: record(fr.response) && (fr.response.error != null
+          // Shared Gemini failure rule (ok:false/success:false/error/status/exit code/nested payload)
+          // plus the plain-text prose-error fallback for string outputs.
+          error: record(fr.response) && (geminiEnvelopeFailed(fr.response)
             || ["output", "result", "content", "stdout"].some((k) => typeof fr.response[k] === "string" && isProseError(fr.response[k]))), item: fr });
       }
     }
@@ -398,7 +410,7 @@ function fieldPinned(guard, obj, key) {
 // 对一次调用把 >=minBytes 的非身份字符串/数组字段替换为 makeMarker(size, text, obj, key) 生成的
 // 标记。返回实际替换的字段数。先算出全部替换再统一提交：任一字段求值抛错时，同一对象里
 // 先算好的字段也不会留下半剪枝的状态（obj 原地修改改为提交时才发生）。
-function pruneFieldsInObject(obj, makeMarker, minBytes, guard) {
+function planFieldReplacements(obj, makeMarker, minBytes, guard) {
   const replacements = [];
   for (const key in obj) {
     if (IDENTITY_KEYS.has(key)) continue;
@@ -422,37 +434,57 @@ function pruneFieldsInObject(obj, makeMarker, minBytes, guard) {
       replacements.push([key, next]);
     }
   }
+  return replacements;
+}
+
+function pruneFieldsInObject(obj, makeMarker, minBytes, guard, beforeWrite) {
+  const replacements = planFieldReplacements(obj, makeMarker, minBytes, guard);
+  if (!replacements.length) return 0;
+  if (!allowWrite(beforeWrite)) return 0;
   for (const [key, value] of replacements) obj[key] = value;
   return replacements.length;
 }
 
 // 对一次调用执行替换：按 payloadKind 分别处理 object / json 字符串 / freeform 字符串。
 // 返回替换的字段数。
-function pruneCall(call, makeMarker, opts, guard) {
+function pruneCall(call, makeMarker, opts, guard, beforeWrite) {
   const { payloadObj, payloadKey, payloadKind } = call;
   if (!payloadObj) return 0;
   if (payloadKind === "object") {
     if (!record(payloadObj[payloadKey])) return 0;
-    return pruneFieldsInObject(payloadObj[payloadKey], makeMarker, opts.minBytes, guard);
+    return pruneFieldsInObject(payloadObj[payloadKey], makeMarker, opts.minBytes, guard, beforeWrite);
   }
   if (payloadKind === "json") {
     const orig = payloadObj[payloadKey];
     if (typeof orig !== "string") return 0;
-    const parsed = safeParseObject(orig);
+    // collectCalls already parsed these arguments into call.inputObject; reuse that parse
+    // instead of JSON.parse-ing the same string a second time. It is a fresh private object
+    // (safeParseObject), never the body field itself, so fail-closed writes stay behind allowWrite.
+    const parsed = record(call.inputObject) ? call.inputObject : null;
     if (!parsed) return 0;
-    const n = pruneFieldsInObject(parsed, makeMarker, opts.minBytes, guard);
-    if (!n) return 0;
+    const replacements = planFieldReplacements(parsed, makeMarker, opts.minBytes, guard);
+    if (!replacements.length) return 0;
+    // Apply temporarily to serialize the candidate; restore on any rejection so a later
+    // strategy retries from the same pristine input the old fresh-parse path saw.
+    const previous = new Map();
+    for (const [key, value] of replacements) {
+      previous.set(key, parsed[key]);
+      parsed[key] = value;
+    }
+    const restore = () => { for (const [key, value] of previous) parsed[key] = value; };
     let next;
-    try { next = JSON.stringify(parsed); } catch { return 0; }
-    if (!wireShorter(next, orig)) return 0;
+    try { next = JSON.stringify(parsed); } catch { restore(); return 0; }
+    if (!wireShorter(next, orig)) { restore(); return 0; }
+    if (!allowWrite(beforeWrite)) { restore(); return 0; }
     payloadObj[payloadKey] = next;
-    return n;
+    return replacements.length;
   }
   if (payloadKind === "freeform") {
     const orig = payloadObj[payloadKey];
     if (typeof orig !== "string" || orig.length < opts.minBytes) return 0;
     const marker = makeMarker(orig.length, orig, payloadObj, payloadKey);
     if (!wireShorter(marker, orig)) return 0;
+    if (!allowWrite(beforeWrite)) return 0;
     payloadObj[payloadKey] = marker;
     return 1;
   }
@@ -462,7 +494,7 @@ function pruneCall(call, makeMarker, opts, guard) {
 // ---------------------------------------------------------------------------
 // 入口
 // ---------------------------------------------------------------------------
-export function pruneToolInputs(body, proto, options, guard, recallMap) {
+export function pruneToolInputs(body, proto, options, guard, recallMap, beforeWrite) {
   if (!record(body)) return 0;
   if (guard && guard.protected) return 0;
   const opts = resolveOptions(options);
@@ -538,7 +570,10 @@ export function pruneToolInputs(body, proto, options, guard, recallMap) {
       if (!P) continue;
       if (!editable(call.row)) continue;
       if (blockProtected(call.block)) continue;
-      if (hasRewriteMarker(JSON.stringify(call.payloadObj))) continue;
+      // A failed Write is the purgeErrors strategy's job after errorTurnDelay; Strategy A must
+      // not supersede it early even when a later successful Read/Write lands on the same path.
+      if (call.result && call.result.error) continue;
+      if (payloadHasRewriteMarker(call)) continue;
       // 找到之后（行号更大）在同一 P 上的完整成功 Read/Write（O(log n)，语义同旧的全量扫描）。
       const supCall = firstEvidenceAfter(P, call.row);
       if (!supCall) continue;
@@ -556,9 +591,10 @@ export function pruneToolInputs(body, proto, options, guard, recallMap) {
           { tool: call.name, inlineFallback });
         return token ? marker + token : marker;
       };
-      const n = pruneCall(call, makeMarker, opts, guard);
+      const n = pruneCall(call, makeMarker, opts, guard, beforeWrite);
       if (n > 0) {
         pruned += n;
+        call.markerScan = true; // the committed marker matches a fresh JSON.stringify scan
         // 钉住覆盖证据：结果行（若存在）与调用行都不许被 historyPrune/historyTrim 删掉。
         if (guard) {
           if (guard.pinnedRows) { guard.pinnedRows.add(supRow); if (supCall.result) guard.pinnedRows.add(supCall.result.row); }
@@ -573,7 +609,7 @@ export function pruneToolInputs(body, proto, options, guard, recallMap) {
     for (const call of calls) {
       if (!editable(call.row)) continue;
       if (blockProtected(call.block)) continue;
-      if (hasRewriteMarker(JSON.stringify(call.payloadObj))) continue;
+      if (payloadHasRewriteMarker(call)) continue;
       if (!call.result || !call.result.error) continue;
       // turnsAfter = 失败调用之后、当前轮之前共有几个模型轮。
       const turnsAfter = turnsBetween(call.row);
@@ -589,8 +625,8 @@ export function pruneToolInputs(body, proto, options, guard, recallMap) {
         return token ? marker + token : marker;
       };
       // 不修改调用对应的错误结果；只清调用入参。
-      const n = pruneCall(call, makeMarker, opts, guard);
-      if (n > 0) pruned += n;
+      const n = pruneCall(call, makeMarker, opts, guard, beforeWrite);
+      if (n > 0) { pruned += n; call.markerScan = true; }
     }
   }
 

@@ -1,18 +1,17 @@
 // 同步 moejs 热路径。只写最后一条 user/tool 的内容，可选缓存断点另行处理。
-import { planImages, isImagePlaceholder, isToolOutputItem, omitDuplicates, replaceHistoryImages } from "./squeeze.images.js";
-import { historyTrim, resolveOptions as resolveHistoryTrimOptions } from "./squeeze.history.js";
+import { planImages, isImagePlaceholder, isToolOutputItem, omitDuplicates, replaceHistoryImages, allowWrite, createImageDescriptorCache } from "./squeeze.images.js";
+import { historyTrim, resolveOptions as resolveHistoryTrimOptions, turnStart, cutText } from "./squeeze.history.js";
 import { distillToolOutput, structuredTrimHistory } from "./squeeze.structured.js";
-import { ChunkSearch, hasRewriteMarker } from "./squeeze.chunks.js";
-import { preparePrune, planPrune, pruneEnabled, hasProtectedFields, isPinnedField, isProtectedObj, PRUNE_PASS } from "./squeeze.prune.js";
+import { ChunkSearch, hasRewriteMarker, singleLineWindows } from "./squeeze.chunks.js";
+import { preparePrune, planPrune, planPruneCandidatesStrict, pruneEnabled, hasProtectedFields, isPinnedField, isProtectedObj, PRUNE_PASS } from "./squeeze.prune.js";
 import { foldSnapshots } from "./squeeze.snapshots.js";
 import { pruneToolInputs } from "./squeeze.inputs.js";
 import { measureWireBytes, estimateJsonChars, recordMetrics } from "./squeeze.metrics.js";
-import { signed, visitText, cloneBody, restoreBody } from "./squeeze.text.js";
-import { buildRecallMap, collectRecallEntries, recallLabelFor, recallTokenForField, resolveRecallOptions } from "./squeeze.recall.js";
-import { resolveSlimOptions, buildHistoryLabels, slimField, isSlimEligible } from "./squeeze.slim.js";
+import { signed, visitText, cloneBody, restoreBody, geminiEnvelopeFailed } from "./squeeze.text.js";
+import { buildRecallMap, collectRecallEntries, recallFacetFor, recallLabelFor, recallTokenForField, resolveRecallOptions } from "./squeeze.recall.js";
+import { resolveSlimOptions, buildHistoryLabels, slimField, isSlimEligible, isSlimTextCandidate } from "./squeeze.slim.js";
 import { applyPreset } from "./squeeze.presets.js";
-import { entityKeyOfLabel } from "./squeeze.stale.js";
-import { evaluateEgressGate, gatePruneValue } from "./squeeze.egress.js";
+import { evaluateEgressGate, gatePruneValue, resolveEgressOptions } from "./squeeze.egress.js";
 import { collectResults } from "./squeeze.prune.protocol.js";
 
 const TRUNC_SUFFIX = "\n...[truncated]";
@@ -62,7 +61,13 @@ function structuralCounts(rows, proto) {
 const ANCHOR = 48;
 const NL = String.fromCharCode(10);
 const PER_ANCHOR = 4;
+// Bounded history-index window (messages immediately before the current row). The default
+// 1024 is already far beyond normal context windows; callers that need a larger window can
+// pass `historyWindowMessages` (clamped to 1..4096). Every scan also remains bounded by
+// scanMax, MAX_HISTORY_FIELDS and visitText's per-row node limit, so widening the window
+// never turns historyIndex into an unbounded full-history pass.
 const MAX_HISTORY_MESSAGES = 1024;
+const MAX_HISTORY_WINDOW_MESSAGES = 4096;
 const MAX_HISTORY_FIELDS = 4096;
 const MAX_DIFF_WORK = 256 * 1024;
 // 超过 MAX_DIFF_WORK 的结果每端只比这么多字符；两端合计仍不超过 MAX_DIFF_WORK。
@@ -155,7 +160,8 @@ function historyIndex(rows, proto, opts, recallMap) {
   const index = { exact: new Map(), heads: new Map(), tails: new Map(), full: [] };
   let budget = opts.scanMax;
   const steps = { left: MAX_HISTORY_FIELDS };
-  const first = Math.max(0, rows.length - 1 - MAX_HISTORY_MESSAGES);
+  const windowMessages = integer(opts.historyWindowMessages, MAX_HISTORY_MESSAGES, 1, MAX_HISTORY_WINDOW_MESSAGES);
+  const first = Math.max(0, rows.length - 1 - windowMessages);
   for (let i = rows.length - 2; i >= first && budget > 0 && steps.left > 0; i--) {
     let ordinal = 0;
     visitText(rows[i], proto, steps, (obj, key, tool) => {
@@ -174,9 +180,10 @@ function historyIndex(rows, proto, opts, recallMap) {
       // the field's recall label, so it agrees with the log's vocabulary. A
       // field the enumerator never logged has no entity and dedupes exactly
       // as before — the entity only orders candidate tries, never what counts
-      // as a match (the diff still verifies).
-      const label = recallMap ? recallLabelFor(recallMap, obj, key) : null;
-      const entry = { text: visible, ref, cut, entity: label ? entityKeyOfLabel(label) : null };
+      // as a match (the diff still verifies). Only the facet is needed here, so
+      // a lazy recall entry never pays the content hash for entity ordering.
+      const facet = recallMap ? recallFacetFor(recallMap, obj, key) : null;
+      const entry = { text: visible, ref, cut, entity: facet };
       remember(index.heads, visible.slice(0, ANCHOR), entry);
       if (!cut) {
         if (opts.chunks) opts.chunks.remember(entry);
@@ -392,6 +399,50 @@ function multiHunk(text, prev, ref, opts, work, chunks, proof) {
   return out;
 }
 
+// Single-line / one-newline char delta, used only by the content-chunks callback when the
+// line-hunk verifier declines (no/short lines). It uses the same bounded stable windows as
+// the probe, expands one exact contiguous matching block character by character, and emits a
+// marker that reconstructs exactly from the history field. Any literal marker in the target
+// or source is already rejected upstream by choose(); the byte gate stays mandatory here.
+function singleLineDelta(text, prev, ref, opts) {
+  if (text.length < 256 || prev.length < 256) return null;
+  if (text.length > MAX_DIFF_WORK || prev.length > MAX_DIFF_WORK) return null;
+  // Only the L < 3 shape the probe fallback targets; multi-line texts keep multiHunk.
+  let first = text.indexOf("\n");
+  if (first >= 0 && text.indexOf("\n", first + 1) >= 0) return null;
+  if (text === prev) return "[identical to " + ref + ", " + text.length + " chars omitted]";
+  const min = Math.max(opts.dedupeMin, 256);
+  let bestLen = 0, bestA = 0, bestB = 0;
+  for (const { start, probe } of singleLineWindows(text)) {
+    if (probe.length < 24) continue;
+    const positions = [];
+    const p = prev.indexOf(probe);
+    if (p >= 0) positions.push(p);
+    const last = prev.lastIndexOf(probe);
+    if (last >= 0 && last !== p) positions.push(last);
+    for (const pos of positions) {
+      let a = pos, b = start;
+      while (a > 0 && b > 0 && prev.charCodeAt(a - 1) === text.charCodeAt(b - 1)) { a--; b--; }
+      let e = pos + probe.length, f = start + probe.length;
+      while (e < prev.length && f < text.length && prev.charCodeAt(e) === text.charCodeAt(f)) { e++; f++; }
+      const len = e - a;
+      if (len > bestLen) { bestLen = len; bestA = a; bestB = b; }
+    }
+  }
+  if (bestLen < min) return null;
+  const len = bestLen, a = bestA, b = bestB;
+  let out;
+  if (b === 0 && a === 0) {
+    out = "[leading " + len + " chars repeated from " + ref + ", omitted]\n" + text.slice(len);
+  } else if (b + len === text.length && a + len === prev.length) {
+    out = text.slice(0, b) + "\n[trailing " + len + " chars repeated from " + ref + ", omitted]";
+  } else {
+    out = text.slice(0, b) + "[... " + ref + " chars " + (a + 1) + "-" + (a + len)
+      + " unchanged, " + len + " chars omitted]" + text.slice(b + len);
+  }
+  return wireShorterFast(out, text) ? out : null;
+}
+
 function delta(text, index, opts, work, proofOut, entityKey) {
   const hit = index.exact.get(exactKey(text));
   if (hit && text.length <= work.exactLeft) {
@@ -468,6 +519,7 @@ function delta(text, index, opts, work, proofOut, entityKey) {
     for (const e of list) (e.entity === entityKey ? same : rest).push(e);
     return same.concat(rest);
   };
+  const tried = new Set();
   if (opts.toolDelta) {
     // 预检：明显无法产出多段差异的候选（单行、无换行、过小/过大）不应占用有限的尝试次数，
     // 否则它们会耗尽 6 次共享配额，令后面的干净候选无机会产出。预检只用 O(1) 判定，不计入配额。
@@ -476,6 +528,7 @@ function delta(text, index, opts, work, proofOut, entityKey) {
       if (c.text.length < 256 || text.length < 256) return null;
       if (c.text.indexOf(NL) < 0 || text.indexOf(NL) < 0) return null;
       if (c.text.length > MAX_DIFF_WORK || text.length > MAX_DIFF_WORK) return null;
+      tried.add(c);
       work.hunkTriesLeft--;
       return multiHunk(text, c.text, c.ref, opts, work);
     };
@@ -495,10 +548,13 @@ function delta(text, index, opts, work, proofOut, entityKey) {
     if (hunk !== null && (edge === null || byteSavings(hunk, edge))) return hunk;
   }
   if (edge === null && opts.chunks && !opts.chunks.stopped) {
-    for (const entry of index.full) candidates.add(entry);
-    return opts.chunks.choose(text, text, candidates, (target, entry, budget, p) =>
-      multiHunk(target, entry.text, entry.ref, opts, { hunkLeft: target.length + entry.text.length }, budget, p),
-      wireShorter, true, proofOut, entityKey);
+    // Only sources middleware actually handed to tryFull/multiHunk are marked tried;
+    // index.full is NOT wholesale-tried, so F can still probe sources beyond the 6-try window.
+    return opts.chunks.choose(text, text, tried, (target, entry, budget, p) => {
+      const hunk = multiHunk(target, entry.text, entry.ref, opts, { hunkLeft: target.length + entry.text.length }, budget, p);
+      if (hunk !== null) return hunk;
+      return singleLineDelta(target, entry.text, entry.ref, opts);
+    }, wireShorter, true, proofOut, entityKey);
   }
   return edge;
 }
@@ -625,6 +681,204 @@ function currentToolName(rows, proto, row) {
   return undefined;
 }
 
+// Facets of current-row fields that could possibly slim on arrival (same bounded visitText walk
+// the current-row loop uses). Lets buildHistoryLabels skip hashing history for fields that can
+// never be compared, and lets the middleware avoid building history labels at all when the
+// current row has no candidate.
+function slimCandidateFacets(rows, proto, recallMap, minChars) {
+  const facets = new Set();
+  if (!Array.isArray(rows) || !rows.length || !recallMap) return facets;
+  visitText(rows[rows.length - 1], proto, { left: MAX_HISTORY_FIELDS }, (obj, key, tool) => {
+    if (!tool) return;
+    const text = obj[key];
+    if (typeof text !== "string" || text.length < minChars) return;
+    const facet = recallFacetFor(recallMap, obj, key);
+    if (facet !== null) facets.add(facet);
+  });
+  return facets;
+}
+
+// Guarded parent-container protection for the current row. visitText reports only the emitted
+// field object; an Anthropic tool_result block (array content), a Responses tool-output item
+// (array output) or a Gemini functionResponse part can itself be in guard.protectedObjs while the
+// inner text block/response is not. Walk the current row once, carrying ancestor protection, and
+// block every descendant field object. Budget overflow fails closed for the whole current row.
+const PROTECTED_SCOPE_ALL = {};
+function currentProtectedScope(guard, root) {
+  if (!guard || !guard.protectedObjs || guard.protectedObjs.size === 0) return null;
+  if (!root || typeof root !== "object") return null;
+  const blocked = new Set();
+  const seen = new Set();
+  let nodes = 8192;
+  let overflow = false;
+  const walk = (value, under, depth) => {
+    if (overflow || !value || typeof value !== "object") return;
+    if (seen.has(value)) return;
+    seen.add(value);
+    if (depth > 64 || --nodes < 0) { overflow = true; return; }
+    const prot = under || guard.protectedObjs.has(value);
+    if (prot) blocked.add(value);
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) walk(value[i], prot, depth + 1);
+    } else {
+      for (const k of Object.keys(value)) walk(value[k], prot, depth + 1);
+    }
+  };
+  walk(root, false, 0);
+  return overflow ? PROTECTED_SCOPE_ALL : blocked;
+}
+
+// Local arrival-slim reproducibility for cache-aligned historyTrim. The next turn must emit the
+// exact head+recall placeholder slimOnArrival sent for a proven re-read, even when cacheAlign would
+// otherwise defer that row in an incomplete batch — and even when snapshotFold (or historyPrune)
+// is off, so guard.foldSupersederRows does not exist. This rule is pure and local to the request:
+//   - the field must have a recall label seen on an earlier history row with the exact same
+//     original payload text, and be slim-eligible under the resolved slim/historyTrim options;
+//   - the cut must be a unique, complete slim marker (exact head prefix/limit, one truncation
+//     marker, and a recall token label matching this field when present);
+//   - the previous turn's exact dedupe must not have won first: replay the previous-turn prefix
+//     through historyTrim and require that no earlier field with the exact same text would have
+//     survived the history pass (otherwise the previous output was [identical to ...], not a slim
+//     stub, and forcing a cut stub would break the prefix).
+// Rows containing any other field that historyTrim would cut are left to normal batching.
+const ARRIVAL_STUB_SUFFIX = "\n...[truncated]";
+const ARRIVAL_TOKEN_RE = / \[recall: ([A-Za-z0-9._\-/:]+#[0-9a-f]{16})\]$/;
+
+function recallOriginalText(recallMap, obj, key) {
+  if (!recallMap || !obj || key == null) return null;
+  const inner = recallMap.get(obj);
+  if (!inner) return null;
+  const value = inner.get(key);
+  return value && typeof value === "object" && typeof value.text === "string" ? value.text : null;
+}
+
+function isUniqueArrivalSlimStub(stub, original, label, maxLen) {
+  if (typeof stub !== "string" || typeof original !== "string" || typeof label !== "string") return false;
+  let base = stub;
+  const token = stub.match(ARRIVAL_TOKEN_RE);
+  if (token) {
+    if (token[1] !== label) return false;
+    base = stub.slice(0, -token[0].length);
+  }
+  if (!base.endsWith(ARRIVAL_STUB_SUFFIX)) return false;
+  const head = base.slice(0, base.length - ARRIVAL_STUB_SUFFIX.length);
+  if (!head || head.length > maxLen) return false;
+  if (base.indexOf(ARRIVAL_STUB_SUFFIX) !== head.length) return false;
+  if (!original.startsWith(head)) return false;
+  return true;
+}
+
+function hasExactTextBefore(rows, proto, beforeIndex, text, dedupeMin) {
+  if (!Array.isArray(rows) || !(beforeIndex > 0)) return false;
+  if (typeof text !== "string" || text.length < dedupeMin) return false;
+  let found = false;
+  const steps = { left: MAX_HISTORY_FIELDS };
+  for (let i = 0; i < beforeIndex && !found && steps.left >= 0; i++) {
+    visitText(rows[i], proto, steps, (obj, key) => {
+      const value = obj[key];
+      if (!found && typeof value === "string" && value.length >= dedupeMin && value === text) found = true;
+    });
+  }
+  return found || steps.left < 0;
+}
+
+function earlierDuplicateSurvivesPreviousTrim(body, rows, proto, index, texts, guard, recallMap, simOptions, forcedRows, dedupeMin) {
+  const rowsKey = proto === "responses" ? "input" : proto === "gemini" ? "contents" : "messages";
+  const prefixBody = { ...body, [rowsKey]: rows.slice(0, index + 1) };
+  const simGuard = guard ? { ...guard, spend: () => {} } : null;
+  let simResult;
+  try {
+    simResult = historyTrim(prefixBody, proto, simOptions, simGuard, recallMap, forcedRows);
+  } catch {
+    return true; // cannot prove the previous-turn outcome: fail closed, do not force
+  }
+  if (!simResult) {
+    for (const text of texts) if (hasExactTextBefore(rows, proto, index, text, dedupeMin)) return true;
+    return false;
+  }
+  const simRows = proto === "responses" ? simResult.input
+    : proto === "gemini" ? simResult.contents : simResult.messages;
+  for (const text of texts) if (hasExactTextBefore(simRows, proto, index, text, dedupeMin)) return true;
+  return false;
+}
+
+function arrivalSlimReproRows(body, rows, proto, recallMap, slimOpts, trimResolved, guard, dedupeMin) {
+  const out = new Set();
+  if (!Array.isArray(rows) || !recallMap || !slimOpts || !trimResolved) return out;
+  if (trimResolved.truncationMode !== "head") return out;
+  if (slimOpts.headChars !== trimResolved.maxToolLength) return out;
+  const start = turnStart(rows, proto);
+  if (start <= 0) return out;
+  const trimMax = trimResolved.maxToolLength;
+  const simOptions = {
+    maxToolLength: trimMax,
+    truncationMode: "head",
+    foldBlankLines: trimResolved.foldBlankLines,
+    cacheAlign: true,
+    batchBytes: trimResolved.batchBytes,
+  };
+  const seenLabels = new Set();
+  const seenTexts = new Map();
+  const steps = { left: MAX_HISTORY_FIELDS };
+  for (let i = 0; i < start; i++) {
+    const item = rows[i];
+    if (!item || typeof item !== "object") continue;
+    let changed = false;
+    let allProven = true;
+    const candidateTexts = [];
+    const rowEvidence = [];
+    // historyTrim shares one budget across all string fields of a Gemini functionResponse; a
+    // multi-field response can cut at a different length than arrival slim's per-field head cut,
+    // so only single-string responses are provably identical. Multi-field ones stay batch-deferred.
+    if (proto === "gemini" && Array.isArray(item.parts)) {
+      for (const part of item.parts) {
+        if (!part || typeof part !== "object") continue;
+        const fr = part.functionResponse != null ? part.functionResponse
+          : part.function_response != null ? part.function_response : null;
+        const resp = fr && typeof fr === "object" ? fr.response : null;
+        if (!resp || typeof resp !== "object" || Array.isArray(resp)) continue;
+        if (geminiEnvelopeFailed(resp)) continue;
+        const strKeys = Object.keys(resp).filter((k) => typeof resp[k] === "string");
+        if (strKeys.length === 0) continue;
+        let total = 0;
+        for (const k of strKeys) total += resp[k].length;
+        if (total > trimMax && strKeys.length > 1) allProven = false;
+      }
+    }
+    visitText(item, proto, steps, (obj, key, tool) => {
+      if (!tool) return;
+      const text = obj[key];
+      if (typeof text !== "string") return;
+      const label = recallLabelFor(recallMap, obj, key);
+      const original = recallOriginalText(recallMap, obj, key) || text;
+      if (label) rowEvidence.push({ label, text: original });
+      // Would historyTrim's head cut change this field (same cutText call it makes)? If so, it
+      // must be an exact proven-re-read arrival placeholder, otherwise forcing the row would
+      // overwrite a field that was not slimmed on arrival.
+      const cut = cutText(text, trimMax, "head", undefined, { map: recallMap, obj, key });
+      if (cut === text) return;
+      changed = true;
+      const earlierTexts = label ? seenTexts.get(label) : null;
+      const proven = !!(label && seenLabels.has(label) && earlierTexts && earlierTexts.has(text)
+        && isSlimEligible(text, label, seenLabels, slimOpts.minChars)
+        && isUniqueArrivalSlimStub(cut, text, label, trimMax));
+      if (proven) candidateTexts.push(text);
+      else allProven = false;
+    });
+    for (const ev of rowEvidence) {
+      seenLabels.add(ev.label);
+      let set = seenTexts.get(ev.label);
+      if (!set) seenTexts.set(ev.label, (set = new Set()));
+      set.add(ev.text);
+    }
+    if (!changed || !allProven || candidateTexts.length === 0) continue;
+    if (earlierDuplicateSurvivesPreviousTrim(body, rows, proto, i, candidateTexts,
+      guard, recallMap, simOptions, out, dedupeMin)) continue;
+    out.add(i);
+  }
+  return out;
+}
+
 function hasCacheControl(body) {
   if (body.cache_control != null) return true;
   for (const blocks of [body.system, body.tools]) {
@@ -655,20 +909,22 @@ function plainUserText(block) {
     && !signed(block) && !isImagePlaceholder(block.text);
 }
 
-function injectCacheControl(body, last, allowMessage) {
+function injectCacheControl(body, last, allowMessage, beforeWrite) {
   if (hasCacheControl(body)) return false;
-  let injected = false;
+  let tool = null;
   if (Array.isArray(body.tools) && body.tools.length) {
-    const tool = body.tools[body.tools.length - 1];
-    if (tool && typeof tool === "object") {
-      tool.cache_control = { type: "ephemeral" };
-      injected = true;
-    }
+    const candidate = body.tools[body.tools.length - 1];
+    if (candidate && typeof candidate === "object") tool = candidate;
   }
-  if (!allowMessage || !last || last.role !== "user" || !Array.isArray(last.content)) return injected;
-  if (!last.content.length || !last.content.every(plainUserText)) return injected;
-  last.content[last.content.length - 1].cache_control = { type: "ephemeral" };
-  return true;
+  const messageBlock = allowMessage && last && last.role === "user" && Array.isArray(last.content)
+    && last.content.length > 0 && last.content.every(plainUserText)
+    ? last.content[last.content.length - 1] : null;
+  if (!tool && !messageBlock) return false;
+  if (!allowWrite(beforeWrite)) return false;
+  let injected = false;
+  if (tool) { tool.cache_control = { type: "ephemeral" }; injected = true; }
+  if (messageBlock) { messageBlock.cache_control = { type: "ephemeral" }; injected = true; }
+  return injected;
 }
 
 // Bounded scan of ONE writable row for anything that forbids a last-message-only image rewrite.
@@ -718,7 +974,7 @@ function wholeProtected(guard) {
 // The only pass allowed after a KNOWN protection stop: standalone dedupe of duplicate images in the
 // current writable message. It never touches history, tool text, truncation or cache boundaries, and
 // it bails out when the current row itself is protected or carries a marker (fail-closed).
-function imageOnlyPass(body, proto, o, guard, state) {
+function imageOnlyPass(body, proto, o, guard, state, ensureSnapshot, imageCache) {
   if (o.imageDedupe === false) return 0;
   // A top-level cache breakpoint may cover the current row too, so a type change there is not
   // provably outside its cached prefix. Keep the whole request as sent (system-local and
@@ -733,7 +989,8 @@ function imageOnlyPass(body, proto, o, guard, state) {
   // The current row is inside the cached prefix if a breakpoint sits on it or on a later row.
   if (guard && rows.length - 1 <= guard.protectedThroughRow) return 0;
   if (rowBlocked(rows[rows.length - 1], proto, { left: MAX_HISTORY_FIELDS })) return 0;
-  return omitDuplicates(planImages(body, proto, o, state));
+  const slots = planImages(body, proto, o, state, imageCache);
+  return omitDuplicates(slots, ensureSnapshot);
 }
 
 export function onRequest(body, ctx) {
@@ -743,6 +1000,8 @@ export function onRequest(body, ctx) {
   // Declared here (not inside the try) so the catch block can restore it too. Null when the copy
   // itself failed — then a failure still passes the request through, but without a restore.
   let snapshot = null;
+  let snapshotAttempted = false;
+  let snapshotFailed = false;
   try {
     if (!body || !ctx) return;
     // Presets resolve here, before any stage reads an option: `preset: "safe"` fills its
@@ -803,7 +1062,6 @@ export function onRequest(body, ctx) {
     const overdue = () => (ctx.signal && ctx.signal.aborted) || nowMs() >= deadlineMs;
     let preparePruneMs = 0;
     let inputPruneMs = 0;
-    try { snapshot = cloneBody(body); } catch { snapshot = null; }
     // Restore the pre-request body and report a whole-request passthrough. Stages report 0: nothing
     // committed survives a restore. `before`/`counts` describe the request as received.
     const abortRequest = (reason) => {
@@ -827,6 +1085,22 @@ export function onRequest(body, ctx) {
       }
       return body;
     };
+    // Everything before this point is read-only. Delay the deep copy until immediately before the
+    // first mutating stage, so fail-closed preflight and no-op requests do not pay for a full clone.
+    // Returns true only when a restore point exists; false (either clone path failed) makes every
+    // write gate veto and aborts the request unchanged (fail-closed).
+    const takeSnapshot = () => {
+      if (snapshotAttempted) return !snapshotFailed && snapshot !== null;
+      snapshotAttempted = true;
+      try {
+        snapshot = cloneBody(body);
+        return snapshot !== null;
+      } catch {
+        snapshot = null;
+        snapshotFailed = true;
+        return false;
+      }
+    };
     if (overdue()) return abortRequest(abortReason());
     // Default-on: this turn's tool text is deduped (content-chunks mode) and old tool results are
     // pruned unless explicitly disabled. Exact dedupe and the line delta share one switch (toolDedupe,
@@ -841,6 +1115,7 @@ export function onRequest(body, ctx) {
       toolDelta: toolDedupe,
       dedupeMin: integer(o.dedupeMin, 512, 1, 1000000),
       scanMax: integer(o.scanMax, 8388608, 0, 16777216),
+      historyWindowMessages: integer(o.historyWindowMessages, MAX_HISTORY_MESSAGES, 1, MAX_HISTORY_WINDOW_MESSAGES),
       truncateToolAbove: integer(o.truncateToolAbove, 24000, 1, 16777216),
       head: integer(o.head, 9000, 0, 16777216), tail: integer(o.tail, 3000, 0, 16777216),
       trim: o.trim === "smart" || o.smartTrim === true,
@@ -870,7 +1145,11 @@ export function onRequest(body, ctx) {
     // in force; the gate never drops or re-runs a request.
     let egressGate = { enabled: false, fired: false };
     let effectivePruneValue = pruneValue;
-    if (pruneOn) {
+    // egressGate is opt-in because the host normally supplies no provider usage anchor. Do not
+    // collect the full tool-text inventory when the gate is disabled: the fixed historyPrune path
+    // performs its own later scan, and this measurement cannot change the result.
+    const egressEnabled = resolveEgressOptions(o.egressGate).enabled;
+    if (pruneOn && egressEnabled) {
       try {
         // Units (see squeeze.egress.js): the gate is specified in chars throughout.
         // estimateJsonChars counts UTF-16 length (chars); collectResults reports the
@@ -894,45 +1173,29 @@ export function onRequest(body, ctx) {
         if (egressGate.fired) effectivePruneValue = gatePruneValue(pruneValue, egressGate);
       } catch { egressGate = { enabled: false, fired: false }; }
     }
+    // One content-fact cache per request: prune preflight, history-image replacement and the
+    // duplicate-image planner all receive the same bounded descriptor map, so repeated identical
+    // images are validated once without changing any budget charge.
+    const imageCache = createImageDescriptorCache();
     let guard = null;
     if (pruneOn) {
       // preparePrune completes its reference and budget checks regardless of where a protected field
       // sits, so `guard.protected` is order-independent. Any unsafe/unknown reference or an exhausted
       // budget still throws PRUNE_PASS and passes the whole request through unchanged.
       const p0 = metricsOn ? nowMs() : 0;
-      guard = preparePrune(body, proto, effectivePruneValue, o);
+      guard = preparePrune(body, proto, effectivePruneValue, o, imageCache);
       if (metricsOn) preparePruneMs = nowMs() - p0;
     }
     if (overdue()) return abortRequest(abortReason());
-    // Reversible pruning: enumerate the originals this request may destroy, BEFORE the first
-    // mutation (foldSnapshots below). The walk is read-only; the map lets each stage attach the
-    // label the hook logged for the exact field it replaces. Skipped entirely when recall is off.
-    let recallMap = null;
-    if (resolveRecallOptions(o.recall).enabled) {
-      try {
-        recallMap = buildRecallMap(collectRecallEntries(body, proto, o));
-      } catch { recallMap = null; }
-      if (guard) guard.recallMap = recallMap;
-    }
-    // In-place slimming on arrival (squeeze.slim.js): the history labels are the re-read
-    // proof — a current-turn field whose recall label already appears in history is content
-    // the model has seen in full, so it may be head-cut on arrival; a first sighting is the
-    // working set and stays whole until the next turn's historyTrim. Built from the pristine
-    // body, before the first mutation below. Inert without a recall map: no labels, no proof,
-    // no recovery path. The placeholder head follows historyTrim's effective maxToolLength,
-    // so a slimmed re-read is byte-identical to what historyTrim will produce for the same
-    // field next turn (default head mode): slimming adds no prefix-cache invalidation of its
-    // own. Under preset:"safe" slimOnArrival resolves to false (see squeeze.presets.js).
-    const slimRows = proto === "responses" ? body.input : proto === "gemini" ? body.contents : body.messages;
-    const historyLabels = recallMap ? buildHistoryLabels(slimRows, proto, recallMap) : new Set();
-    const trimResolved = resolveHistoryTrimOptions(resolveHistoryTrim(o.historyTrim), proto);
-    const slimOpts = resolveSlimOptions(o.slimOnArrival, trimResolved ? trimResolved.maxToolLength : 2000);
     // Only a top-level breakpoint or cached content keeps the whole request as sent. Any other
     // protection handled by the preflight is narrower and leaves just the affected rows/fields verbatim.
+    // Handle it before the recall pre-scan and history-label build: a protected request never uses
+    // either, so neither should walk or hash the body. The narrow image pass is unchanged.
     if (wholeProtected(guard)) {
       // The whole request stays as sent, so the narrow image pass is a transaction of its own: if it
       // too runs out of budget it commits nothing at all.
-      const imgDedupe = imageOnlyPass(body, proto, o, guard, { failed: false });
+      const imgDedupe = imageOnlyPass(body, proto, o, guard, { failed: false }, takeSnapshot, imageCache);
+      if (snapshotFailed) return abortRequest("error");
       if (o.debug) console.log("squeeze: " + proto + " protected=historyPrune image-only dedupe=" + imgDedupe);
       if (metricsOn) {
         const after = (!bytesEstimated && imgDedupe > 0) ? metricsWire(body) : before;
@@ -949,9 +1212,60 @@ export function onRequest(body, ctx) {
       }
       return body;
     }
+    // Reversible pruning: enumerate the originals this request may destroy, BEFORE the first
+    // mutation (foldSnapshots below). The walk is read-only; the map lets each stage attach the
+    // label the hook logged for the exact field it replaces. Skipped entirely when recall is off.
+    // The middleware keeps entries lazy: only fields a stage actually rewrites (or compares for
+    // the slim re-read proof) pay the O(text) recall hash; the hook/CLI default stays eager.
+    let recallMap = null;
+    let jointPruneCandidates = null;
+    if (resolveRecallOptions(o.recall).enabled) {
+      try {
+        recallMap = buildRecallMap(collectRecallEntries(body, proto, { recall: o.recall, lazyLabels: true }), { lazyLabels: true });
+      } catch { recallMap = null; }
+      if (guard) guard.recallMap = recallMap;
+    }
+    const trimResolved = resolveHistoryTrimOptions(resolveHistoryTrim(o.historyTrim), proto);
+    const jointCacheAlign = !!(trimResolved && trimResolved.cacheAlign && pruneOn);
+    const reservedPruneFields = new WeakMap();
+    if (jointCacheAlign && !wholeProtected(guard)) {
+      const rowsForPrune = proto === "responses" ? body.input : proto === "gemini" ? body.contents : body.messages;
+      jointPruneCandidates = planPruneCandidatesStrict(rowsForPrune, proto, guard);
+      for (const entry of jointPruneCandidates) {
+        let keys = reservedPruneFields.get(entry.obj);
+        if (!keys) reservedPruneFields.set(entry.obj, (keys = new Set()));
+        keys.add(entry.key);
+      }
+    }
+    const slimOpts = resolveSlimOptions(o.slimOnArrival, trimResolved ? trimResolved.maxToolLength : 2000);
+    // In-place slimming on arrival (squeeze.slim.js): the history labels are the re-read
+    // proof — a current-turn field whose recall label already appears in history is content
+    // the model has seen in full, so it may be head-cut on arrival; a first sighting is the
+    // working set and stays whole until the next turn's historyTrim. Built from the pristine
+    // body, before the first mutation below. Inert without a recall map: no labels, no proof,
+    // no recovery path. The placeholder head follows historyTrim's effective maxToolLength,
+    // so a slimmed re-read is byte-identical to what historyTrim will produce for the same
+    // field next turn (default head mode): slimming adds no prefix-cache invalidation of its
+    // own. Under preset:"safe" slimOnArrival resolves to false (see squeeze.presets.js).
+    // Only build the history label set when every gate needs it AND the current row has a
+    // potential slim candidate; otherwise no field could ever ask whether its label is in history.
+    let historyLabels = null;
+    if (recallMap && toolDedupe && slimOpts) {
+      const slimRows = proto === "responses" ? body.input : proto === "gemini" ? body.contents : body.messages;
+      const facets = slimCandidateFacets(slimRows, proto, recallMap, slimOpts.minChars);
+      if (facets.size) historyLabels = buildHistoryLabels(slimRows, proto, recallMap, facets);
+    }
+    // Proven re-read rows whose arrival-slim placeholder must be reproduced by cache-aligned
+    // historyTrim regardless of snapshotFold/historyPrune presence. Computed after foldSnapshots/
+    // inputPrune so the prior-turn dedupe replay sees the same history text mutations; recallMap
+    // still resolves each original field's label/text by object identity.
+    let slimReproRows = null;
     // Fold stale same-target snapshots in place first, so trim and prune below see the reduced
-    // history bytes, and pin the row each marker points at so they keep it.
-    const folded = foldSnapshots(body, proto, o, guard, recallMap);
+    // history bytes, and pin the row each marker points at so they keep it. foldSnapshots calls
+    // takeSnapshot only after it has a concrete write plan.
+    const folded = foldSnapshots(body, proto, o, guard, recallMap, takeSnapshot,
+      jointCacheAlign ? reservedPruneFields : null);
+    if (snapshotFailed) return abortRequest("error");
     if (overdue()) return abortRequest(abortReason());
     // Protect every field/row a live in-request reference still needs so neither trim nor prune changes
     // what the reference points at. Trim rewrites a copy-on-write body; prune works on its rows.
@@ -959,15 +1273,22 @@ export function onRequest(body, ctx) {
     // Tool-call input pruning runs before structured/trim/planPrune so it can pin superseding
     // Read/Write evidence rows in `guard` before downstream stages consider rewriting them.
     const ip0 = metricsOn ? nowMs() : 0;
-    const inputPruned = pruneToolInputs(request, proto, o, guard, recallMap);
+    const inputPruned = pruneToolInputs(request, proto, o, guard, recallMap, takeSnapshot);
     inputPruneMs = metricsOn ? nowMs() - ip0 : 0;
+    if (snapshotFailed) return abortRequest("error");
     if (overdue()) return abortRequest(abortReason());
+    if (trimResolved && trimResolved.cacheAlign && toolDedupe && slimOpts && recallMap) {
+      const reproRows = proto === "responses" ? body.input : proto === "gemini" ? body.contents : body.messages;
+      slimReproRows = arrivalSlimReproRows(body, reproRows, proto, recallMap, slimOpts, trimResolved,
+        guard, opts.dedupeMin);
+    }
     // Tool-aware structured distillation runs on genuinely old history only (strictly before the
     // latest complete turn), never on the current turn or the guarded reference rows. It is a
     // separate opt-in: with `structuredTrim` absent the request path is exactly the 0.4.3 one.
     if (o.structuredTrim === true) {
       const distilled = structuredTrimHistory(request, proto, o, guard, recallMap);
       if (distilled) {
+        if (!takeSnapshot()) return abortRequest("error");
         request = distilled;
         if (proto === "responses") body.input = distilled.input;
         else if (proto === "gemini") body.contents = distilled.contents;
@@ -977,14 +1298,47 @@ export function onRequest(body, ctx) {
     }
     if (overdue()) return abortRequest(abortReason());
     if (pruneOn) {
-      trimmed = historyTrim(body, proto, resolveHistoryTrim(o.historyTrim), guard, recallMap);
+      const trimCacheAligned = !!(trimResolved && trimResolved.cacheAlign);
+      if (trimCacheAligned) {
+        const currentRows = proto === "responses" ? body.input : proto === "gemini" ? body.contents : body.messages;
+        // Earlier copy-on-write stages may replace a candidate field. Retain only candidates whose
+        // exact original owner and text are still present; never apply a stale marker elsewhere.
+        const candidates = (jointPruneCandidates || []).filter((entry) => {
+          const root = currentRows[entry.row];
+          const pending = [root];
+          let left = 65536;
+          while (pending.length && --left >= 0) {
+            const cur = pending.pop();
+            if (cur === entry.obj) return cur[entry.key] === entry.text;
+            if (!cur || typeof cur !== "object") continue;
+            for (const key of Object.keys(cur)) {
+              const value = cur[key];
+              if (value && typeof value === "object") pending.push(value);
+            }
+          }
+          return false;
+        });
+        const prunePlan = { entries: candidates, applied: 0 };
+        trimmed = historyTrim(body, proto, resolveHistoryTrim(o.historyTrim), guard,
+          recallMap, slimReproRows, prunePlan);
+        pruned = { length: prunePlan.applied };
+      } else {
+        trimmed = historyTrim(body, proto, resolveHistoryTrim(o.historyTrim), guard, recallMap, slimReproRows);
+        request = trimmed || body;
+        const requestRows = proto === "responses" ? request.input : proto === "gemini" ? request.contents : request.messages;
+        const trimMakesPruneImpossible = trimResolved && trimResolved.truncationMode !== "structured"
+          && trimResolved.maxToolLength + 1024 < guard.min;
+        pruned = trimMakesPruneImpossible ? [] : planPrune(requestRows, proto, guard);
+        if (pruned.length && !takeSnapshot()) return abortRequest("error");
+        for (const entry of pruned) entry.obj[entry.key] = entry.marker;
+      }
       request = trimmed || body;
-      const prerows = proto === "responses" ? request.input : proto === "gemini" ? request.contents : request.messages;
-      pruned = planPrune(prerows, proto, guard);
-      for (const entry of pruned) entry.obj[entry.key] = entry.marker;
     } else {
-      trimmed = historyTrim(body, proto, resolveHistoryTrim(o.historyTrim), null, recallMap);
+      trimmed = historyTrim(body, proto, resolveHistoryTrim(o.historyTrim), null, recallMap, slimReproRows);
     }
+    // historyTrim is copy-on-write. Publish its new protocol array only after the transaction
+    // snapshot exists, regardless of whether historyPrune is enabled.
+    if (trimmed && !takeSnapshot()) return abortRequest("error");
     if (overdue()) return abortRequest(abortReason());
     let workRows = proto === "responses" ? request.input : proto === "gemini" ? request.contents : request.messages;
     if (trimmed) {
@@ -999,7 +1353,8 @@ export function onRequest(body, ctx) {
     // out of budget, the history rewrite is skipped AND the current row's planned omissions are
     // dropped, so the request keeps every image it was sent with instead of losing just the newest one.
     const images = { failed: false };
-    const historyImages = replaceHistoryImages(request, proto, o, guard, images);
+    const historyImages = replaceHistoryImages(request, proto, o, guard, images, takeSnapshot, imageCache);
+    if (snapshotFailed) return abortRequest("error");
     // images.failed is the node-budget verdict (a history too large to certify), not a scanMax
     // exhaustion: it is set before the loop, so no image was replaced, and the shared verdict
     // already drops the current row's planned omissions below (planImages reads it). A scanMax
@@ -1011,14 +1366,26 @@ export function onRequest(body, ctx) {
       hunkLeft: Math.min(opts.scanMax, MAX_DIFF_WORK), hunkTriesLeft: MAX_HUNK_TRIES };
     if (toolDedupe && !truncate && toolDedupeMode === "content-chunks") opts.chunks = new ChunkSearch(opts.scanMax);
     const currentRow = workRows.length - 1;
+    const protectedCurrent = guard ? currentProtectedScope(guard, workRows[currentRow]) : null;
+    // The tool name of the current row depends only on workRows/proto/currentRow, which are fixed
+    // for this pass; resolve the lookback once and reuse it across fields (recall token, slim,
+    // structured distillation) instead of walking the preceding rows per field.
+    let currentToolResolved = false;
+    let currentToolValue;
+    const currentTool = () => {
+      if (!currentToolResolved) {
+        currentToolResolved = true;
+        currentToolValue = currentToolName(workRows, proto, currentRow);
+      }
+      return currentToolValue;
+    };
     // Reversible pruning for the current row's opt-in truncation (truncateToolText): append the
     // recall token for the original, when the pre-pass logged this exact field. If the token
     // would erase the saving, keep the bare cut. The dedupe path above needs no token: its
     // replacement references the original, which stays in the request.
     const recallSuffixed = (obj, key, text, cut) => {
       if (!cut || cut === text || !recallMap) return cut;
-      const token = recallTokenForField(recallMap, obj, key, text,
-        { tool: currentToolName(workRows, proto, currentRow) });
+      const token = recallTokenForField(recallMap, obj, key, text, { tool: currentTool() });
       if (!token) return cut;
       const withToken = cut + token;
       return wireShorter(withToken, text) ? withToken : cut;
@@ -1036,17 +1403,20 @@ export function onRequest(body, ctx) {
       // A current-turn field carrying an unparseable reserved-keyword fragment or lossy marker is left
       // verbatim too (field-level pin), without blocking trim/dedupe of any sibling field.
       if (guard && isPinnedField(guard, obj, key)) return;
-      // The current row is inside the cached prefix a message-row breakpoint protects, or the field is
-      // owned by a signed/thinking block: leave it byte-identical like the pruned history would be.
-      if (guard && (currentRow <= guard.protectedThroughRow || isProtectedObj(guard, obj))) return;
+      // The current row is inside the cached prefix a message-row breakpoint protects, or the field
+      // (or any parent container: Anthropic tool_result block, Responses output item, Gemini
+      // functionResponse part/row) is a guarded protected object: leave it byte-identical.
+      if (guard && (currentRow <= guard.protectedThroughRow || isProtectedObj(guard, obj)
+          || protectedCurrent === PROTECTED_SCOPE_ALL
+          || (protectedCurrent && protectedCurrent.has(obj)))) return;
       const text = obj[key];
       // Entity-label staleness (squeeze.stale.js): the field's entity is the
       // facet of its recall label, so it agrees with the log's vocabulary and
       // with the entities historyIndex attached to the history fields. A field
       // the enumerator never logged has no entity and dedupes exactly as
-      // before; the slim block below reuses the same label.
-      const fieldLabel = recallMap ? recallLabelFor(recallMap, obj, key) : null;
-      const entityKey = fieldLabel ? entityKeyOfLabel(fieldLabel) : null;
+      // before; only the facet is read here, never the content hash.
+      const fieldFacet = recallMap ? recallFacetFor(recallMap, obj, key) : null;
+      const entityKey = fieldFacet;
       if (toolDedupe && text.length >= opts.dedupeMin) {
         if (!index) index = historyIndex(workRows, proto, opts, recallMap);
         // Field-local proof ONLY when F can actually run (chunks + exact content-chunks mode). Legacy
@@ -1054,6 +1424,7 @@ export function onRequest(body, ctx) {
         const proof = opts.chunks && toolDedupeMode === "content-chunks" ? {} : null;
         const replacement = delta(text, index, opts, work, proof, entityKey);
         if (replacement !== null && ((proof && proof.proven === true && proof.out === replacement) ? true : byteSavings(replacement, text))) {
+          if (!takeSnapshot()) return;
           obj[key] = replacement;
           deduped++;
           return;
@@ -1070,12 +1441,15 @@ export function onRequest(body, ctx) {
       // A first sighting is the working set and is left whole until compaction.
       // Returns before truncate so a slimmed field is never re-processed in this pass.
       // Inert without a recall map (no label, no proof of a prior sighting, no recovery).
-      if (toolDedupe && slimOpts && recallMap) {
-        const label = fieldLabel;
-        if (isSlimEligible(text, label, historyLabels, slimOpts.minChars)) {
-          const cut = slimField(text, slimOpts.headChars, currentToolName(workRows, proto, currentRow),
+      if (toolDedupe && slimOpts && recallMap && fieldFacet && historyLabels && historyLabels.size
+          && isSlimTextCandidate(text, slimOpts.minChars)) {
+        // Resolve the lazy label only after the cheap shape/facet gates: a field that cannot
+        // slim never pays the content hash just to prove it.
+        const label = recallLabelFor(recallMap, obj, key);
+        if (label && isSlimEligible(text, label, historyLabels, slimOpts.minChars)) {
+          const cut = slimField(text, slimOpts.headChars, currentTool(),
             { map: recallMap, obj, key });
-          if (cut && cut !== text && wireShorter(cut, text)) { obj[key] = cut; slimmed++; return; }
+          if (cut && cut !== text && wireShorter(cut, text)) { if (!takeSnapshot()) return; obj[key] = cut; slimmed++; return; }
         }
       }
       if (truncate && text.length > opts.truncateToolAbove) {
@@ -1084,28 +1458,30 @@ export function onRequest(body, ctx) {
         if (opts.structuredTrim) {
           // The turn's truncation threshold is also the distillation floor: only text the caller
           // already wanted cut is considered, so `truncateToolAbove` keeps its meaning.
-          const di = distillToolOutput(text, currentToolName(workRows, proto, currentRow),
+          const di = distillToolOutput(text, currentTool(),
             { ...opts, minBytes: 0 });
-          if (di !== null) { obj[key] = recallSuffixed(obj, key, text, di); truncated++; return; }
+          if (di !== null) { if (!takeSnapshot()) return; obj[key] = recallSuffixed(obj, key, text, di); truncated++; return; }
         }
         // smartTrim 有损且 opt-in；structured JSON 保持结构，走无损首尾截断。smartTrim 内部已保证
         // 只在确实比原文更短、且不比普通 head-tail 更大时才用诊断版，否则回退 head-tail。
         if (opts.trim && !looksStructured(text)) {
           const replacement = smartTrim(text, opts);
-          if (replacement !== null) { obj[key] = recallSuffixed(obj, key, text, replacement); truncated++; }
+          if (replacement !== null) { if (!takeSnapshot()) return; obj[key] = recallSuffixed(obj, key, text, replacement); truncated++; }
         } else {
           // 普通 head-tail：首尾在 out 与原文中逐字相同，JSON 字节相消；只比较被删中段与标记，
           // 不受 head/tail 体量与 BYTE_SCAN_LIMIT 影响（否则 head+tail>1M 时会被误判为不省）。
           const t = truncateText(text, opts);
-          if (t !== null && truncateBeneficial(text, t)) { obj[key] = recallSuffixed(obj, key, text, t.out); truncated++; }
+          if (t !== null && truncateBeneficial(text, t)) { if (!takeSnapshot()) return; obj[key] = recallSuffixed(obj, key, text, t.out); truncated++; }
         }
       }
     });
     // The current row is inside the cached prefix when a breakpoint sits on it or on a later row;
     // then this turn's duplicate-image omission is skipped so the prefix stays byte-identical.
+    if (snapshotFailed) return abortRequest("error");
     if (overdue()) return abortRequest(abortReason());
     if (o.imageDedupe !== false && !(guard && currentRow <= guard.protectedThroughRow)) {
-      imgDeduped = omitDuplicates(planImages(request, proto, o, images));
+      imgDeduped = omitDuplicates(planImages(request, proto, o, images, imageCache), takeSnapshot);
+      if (snapshotFailed) return abortRequest("error");
     }
     // Adding a breakpoint after changing history would mark a different prefix for caching. Both
     // history-image omission (historyImages) and historyTrim rewrites change the history prefix, so
@@ -1114,9 +1490,11 @@ export function onRequest(body, ctx) {
     // markers exactly as sent, so installing the plugin never changes cache boundaries on its own.
     // Adding a breakpoint after a real history rewrite would mark a different prefix for caching.
     let cacheInjected = false;
+    if (snapshotFailed) return abortRequest("error");
     if (overdue()) return abortRequest(abortReason());
     if (!historyImages && !trimmed && !folded && !structured && !inputPruned && !pruned.length && !(guard && guard.hasReference) && proto === "anthropic" && o.cacheControl === "auto") {
-      cacheInjected = injectCacheControl(request, workRows[workRows.length - 1], deduped + truncated + imgDeduped + slimmed === 0);
+      cacheInjected = injectCacheControl(request, workRows[workRows.length - 1], deduped + truncated + imgDeduped + slimmed === 0, takeSnapshot);
+      if (snapshotFailed) return abortRequest("error");
     }
     // 历史截断可能替换了某些条目/块，把它们写回入参的数组；未改动时 rows、request 与 body 同源，
     // 此赋值是幂等的（无改写）。全部逻辑都作用在 request/workRows 上，最后只需回写一次。

@@ -35,9 +35,9 @@ export function utf8Bytes(text, room = Infinity) {
 // snapshotted before the first mutating stage and restored byte-identical if any later stage
 // fails, the deadline fires, or the caller cancels. structuredClone is preferred (it keeps
 // `undefined` fields and circular shapes); the JSON round-trip is the fallback for runtimes
-// without it (moejs has no Buffer and may lack structuredClone). Throws only when neither
-// copy works — callers must treat a failed snapshot as best-effort (no restore available),
-// never as a reason to drop the request.
+// without it (moejs has no Buffer and may lack structuredClone). Throws when neither copy works —
+// callers must treat that as a failed transaction and fail closed: skip every mutating stage
+// instead of writing a request that has no restore point.
 export function cloneBody(body) {
   if (typeof structuredClone === "function") {
     try { return structuredClone(body); } catch { /* fall through to the JSON copy */ }

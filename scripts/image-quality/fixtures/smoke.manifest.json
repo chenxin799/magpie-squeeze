@@ -1,0 +1,201 @@
+{
+  "schema": "magpie-squeeze-image-quality-manifest/1",
+  "description": "Offline synthetic fixture for the development-only image quality framework. No real user images. Baseline-only smoke manifest (no exploratory candidates).",
+  "seed": 20261227,
+  "thresholds": {
+    "gateSavingsPct": 5,
+    "minWireSavingsPct": 2
+  },
+  "tune": [
+    "jpeg-photo-tune",
+    "screenshot-ui-tune",
+    "photo-png-tune",
+    "icon-alpha-tune",
+    "webp-source-tune"
+  ],
+  "holdout": [
+    "jpeg-photo-holdout",
+    "screenshot-ui-holdout",
+    "photo-png-holdout",
+    "icon-alpha-holdout",
+    "webp-source-holdout"
+  ],
+  "samples": [
+    {
+      "id": "jpeg-photo-tune",
+      "file": "samples/jpeg-photo-tune.jpg",
+      "mime": "image/jpeg",
+      "bytes": 37851,
+      "sha256": "cc276749ed5d7db4f8ee6ea2939d0f60a3986d89e2abb037a0a82bff76c1c358",
+      "format": "jpeg",
+      "width": 320,
+      "height": 240,
+      "hasAlpha": false,
+      "split": "tune",
+      "tags": [
+        "synthetic",
+        "photo",
+        "jpeg"
+      ]
+    },
+    {
+      "id": "jpeg-photo-holdout",
+      "file": "samples/jpeg-photo-holdout.jpg",
+      "mime": "image/jpeg",
+      "bytes": 34309,
+      "sha256": "06f46213617f02aa9d9b711c44a90cd67033ec822f891f0269d25c0ce50fae84",
+      "format": "jpeg",
+      "width": 300,
+      "height": 225,
+      "hasAlpha": false,
+      "split": "holdout",
+      "tags": [
+        "synthetic",
+        "photo",
+        "jpeg"
+      ]
+    },
+    {
+      "id": "screenshot-ui-tune",
+      "file": "samples/screenshot-ui-tune.png",
+      "mime": "image/png",
+      "bytes": 15661,
+      "sha256": "d047dbb2e46162680495b5c8217c19273a2b09b72eb70a67b9759dca72d14c05",
+      "format": "png",
+      "width": 480,
+      "height": 300,
+      "hasAlpha": false,
+      "split": "tune",
+      "tags": [
+        "synthetic",
+        "screenshot",
+        "png"
+      ]
+    },
+    {
+      "id": "screenshot-ui-holdout",
+      "file": "samples/screenshot-ui-holdout.png",
+      "mime": "image/png",
+      "bytes": 13557,
+      "sha256": "fdcd83bc128eb735db21c65b7a675b2275a3ccb871db8cbfba7458b3616c11ad",
+      "format": "png",
+      "width": 440,
+      "height": 280,
+      "hasAlpha": false,
+      "split": "holdout",
+      "tags": [
+        "synthetic",
+        "screenshot",
+        "png"
+      ]
+    },
+    {
+      "id": "photo-png-tune",
+      "file": "samples/photo-png-tune.png",
+      "mime": "image/png",
+      "bytes": 49442,
+      "sha256": "239b2d61bb27036f057f85ada81bec95696020feb354b6ffe67152d6c38a7f20",
+      "format": "png",
+      "width": 160,
+      "height": 120,
+      "hasAlpha": false,
+      "split": "tune",
+      "tags": [
+        "synthetic",
+        "photo-like",
+        "opaque",
+        "png"
+      ]
+    },
+    {
+      "id": "photo-png-holdout",
+      "file": "samples/photo-png-holdout.png",
+      "mime": "image/png",
+      "bytes": 61275,
+      "sha256": "530d10e9e4a4d9c6b449f3f2c525f34da942f966fd0260ef20fabc3a2a9e94e1",
+      "format": "png",
+      "width": 180,
+      "height": 132,
+      "hasAlpha": false,
+      "split": "holdout",
+      "tags": [
+        "synthetic",
+        "photo-like",
+        "opaque",
+        "png"
+      ]
+    },
+    {
+      "id": "icon-alpha-tune",
+      "file": "samples/icon-alpha-tune.png",
+      "mime": "image/png",
+      "bytes": 37102,
+      "sha256": "5ed96358fe4c57ff36e046e22e8efd421fd22a5a292e2f766859d9c3d9ffe200",
+      "format": "png",
+      "width": 96,
+      "height": 96,
+      "hasAlpha": true,
+      "split": "tune",
+      "tags": [
+        "synthetic",
+        "icon",
+        "alpha",
+        "png"
+      ]
+    },
+    {
+      "id": "icon-alpha-holdout",
+      "file": "samples/icon-alpha-holdout.png",
+      "mime": "image/png",
+      "bytes": 31189,
+      "sha256": "19eaae766bc49cb728351733621fec13994aa22b25976a6a07dbe730fd0a2401",
+      "format": "png",
+      "width": 88,
+      "height": 88,
+      "hasAlpha": true,
+      "split": "holdout",
+      "tags": [
+        "synthetic",
+        "icon",
+        "alpha",
+        "png"
+      ]
+    },
+    {
+      "id": "webp-source-tune",
+      "file": "samples/webp-source-tune.webp",
+      "mime": "image/webp",
+      "bytes": 15750,
+      "sha256": "d0e2a8375dfb941f2d0e9dad1b339ae1ab3f5737a87224e40e2f7168a3c3113a",
+      "format": "webp",
+      "width": 240,
+      "height": 180,
+      "hasAlpha": false,
+      "split": "tune",
+      "tags": [
+        "synthetic",
+        "photo",
+        "webp"
+      ]
+    },
+    {
+      "id": "webp-source-holdout",
+      "file": "samples/webp-source-holdout.webp",
+      "mime": "image/webp",
+      "bytes": 13852,
+      "sha256": "d456638b986e6d4ee667d4918d8cf43c8ac71e36ad0a93c094ab35826c9680a3",
+      "format": "webp",
+      "width": 220,
+      "height": 168,
+      "hasAlpha": false,
+      "split": "holdout",
+      "tags": [
+        "synthetic",
+        "photo",
+        "webp"
+      ]
+    }
+  ],
+  "name": "synthetic-baseline-smoke",
+  "candidates": []
+}

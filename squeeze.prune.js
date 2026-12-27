@@ -6,8 +6,21 @@ import { collectResults } from "./squeeze.prune.protocol.js";
 import { recallTokenForField } from "./squeeze.recall.js";
 import { orderPruneCandidates } from "./squeeze.stale.js";
 
-const MAX_NODES = 16384;
+// historyPrune.maxNodes: default 65,536 visited nodes, hard ceiling 262,144. Out-of-range policy:
+// an absent, non-integer or negative value uses the default; a value above the ceiling is clamped
+// to the ceiling (it is never silently lowered to the default). 0 is valid and exhausts the node
+// budget on the first visit, which fails closed with PRUNE_PASS.
+const DEFAULT_MAX_NODES = 65536;
+const MAX_NODES = 262144;
+// triggerBytes, targetBytes, batchBytes and the tail watermark keep the fixed 16 MiB ceiling.
 const MAX_BYTES = 16 * 1024 * 1024;
+// historyPrune.scanMax is separate from the middleware-wide scanMax: default 16 MiB and a scan-only
+// ceiling of 32 MiB, so the longer history default can be raised without relaxing trigger/target/
+// batch/watermark's 16 MiB limits. Out-of-range policy: absent, non-integer or negative -> default
+// 16 MiB; above the 32 MiB ceiling -> clamped to the ceiling (never silently back to the old 8 MiB
+// default). 0 stays valid and makes the first spend fail closed with PRUNE_PASS.
+const DEFAULT_SCAN_MAX = 16 * 1024 * 1024;
+const MAX_SCAN_MAX = 32 * 1024 * 1024;
 export const PRUNE_PASS = "PRUNE_PASS";
 // A verification/budget failure that must become a whole-request pass-through. Protection is NOT a
 // failure here: the walk below records it and finishes its reference/budget checks, so the outcome
@@ -37,6 +50,21 @@ export function isProtectedRow(guard, row) {
 export function isProtectedObj(guard, obj) {
   return !!(guard && guard.protectedObjs && guard.protectedObjs.has(obj));
 }
+// Fields whose base text cost (1 + text.length) was already charged by preparePrune's reference
+// walk. Each request owns its WeakMap; keys are the original objects, never copied/migrated ones.
+export function isPrepaidField(guard, obj, key, text) {
+  if (!guard || !guard.chargedFields || obj == null) return false;
+  const fields = guard.chargedFields.get(obj);
+  return !!fields && fields.get(key) === text && obj[key] === text;
+}
+export function forgetPrepaidField(guard, obj, key) {
+  if (!guard || !guard.chargedFields || obj == null) return;
+  const fields = guard.chargedFields.get(obj);
+  if (fields) fields.delete(key);
+}
+export function clearPrepaidFields(guard) {
+  if (guard) guard.chargedFields = new WeakMap();
+}
 // The exact field set the preflight treats as protected. Shared so the middleware can re-scan just
 // the current writable row before it considers any narrower pass.
 export function hasProtectedFields(v) {
@@ -55,6 +83,14 @@ const cacheFields = v => v.cache_control != null;
 const cachedContentFields = v => v.cachedContent != null || v.cached_content != null;
 const record = x => x !== null && typeof x === "object" && !Array.isArray(x);
 const integer = (n, d, lo, hi) => Number.isSafeInteger(n) && n >= lo && n <= hi ? n : d;
+// Clamp-above resolvers for the two budget options that have an explicit default and hard ceiling.
+// A value above the ceiling stays at the ceiling rather than reverting to the default (or to the
+// legacy 8 MiB scan budget); only an unusable value (missing/non-integer/negative) takes the default.
+function resolveBudgetOption(raw, key, def, ceiling) {
+  const v = record(raw) ? raw[key] : undefined;
+  if (!Number.isSafeInteger(v) || v < 0) return def;
+  return Math.min(v, ceiling);
+}
 export function pruneEnabled(raw, proto) {
   return raw === true || (record(raw) && (raw.protocols === undefined ||
     (Array.isArray(raw.protocols) && raw.protocols.includes(proto))));
@@ -101,18 +137,21 @@ const SCAN_GATE = /[[\] 已见同【]/;
 
 // Uses the exact delta writer's ordinal traversal (including its error exclusions). The separate
 // outer JSON walk finds marker *carriers* even in errors, tool args, system or protected metadata.
-function checkReferences(body, rows, proto, spend, budget, msgByteCap, pinMode) {
+function checkReferences(body, rows, proto, spend, budget, msgByteCap, pinMode, maxNodes, cache) {
   const pinnedRows = new Set(), textSourceRows = new Set(), imagePins = new Set();
   // Fields carrying a lossy marker or a locator-shaped reserved-keyword fragment are pinned
   // verbatim; their row is NOT pinned, so sibling fields and other turns still prune. Under
   // pinMode "loose" (default) a bare incidental fragment does not pin at all (see LOCATOR_SHAPE);
   // under "strict" any unparseable fragment pins, as in 0.4.3.
   const pinnedFields = new Map();
+  // Direct string fields (row >= 0) whose base text fee scanMaybeJson already charged:
+  // object -> Map(key -> original text). Decoded JSON values and system/tools are not recorded.
+  const chargedFields = new WeakMap();
   // Objects carrying a signed/thinking/reasoning field. Their siblings stay eligible; the planner
   // only refuses to replace a value owned by one of these (e.g. a signed text part in a tool_result).
   const protectedObjs = new Set();
   const textRows = new Map(), lineCounts = new Map(), images = new Map();
-  let nodes = MAX_NODES, hasReference = false;
+  let nodes = maxNodes, hasReference = false;
   // Narrowed protection (0.5.0). Whole-request protection is reserved for a top-level cache
   // breakpoint or cached content: anything narrower must not disable trimming of the whole request.
   // A breakpoint on a message row protects the contiguous cached prefix up to that row; a breakpoint
@@ -135,7 +174,7 @@ function checkReferences(body, rows, proto, spend, budget, msgByteCap, pinMode) 
     if (!textRows.has(row)) {
       // Bound the property reads by what is left of the shared budget: visitText stops after
       // `steps.left` fields, so an eager enumeration of a hostile row cannot outrun the budget.
-      const fields = [], steps = { left: MAX_NODES, spend };
+      const fields = [], steps = { left: maxNodes, spend };
       visitText(rows[row], proto, steps, (obj, key) => { fields.push(obj[key]); });
       if (steps.left < 0) stop();
       textRows.set(row, fields);
@@ -168,7 +207,7 @@ function checkReferences(body, rows, proto, spend, budget, msgByteCap, pinMode) 
       if (block.type === "tool_result" && block.is_error === true) inError = true;
       parts = proto === "anthropic" && block.type === "tool_result" ? block.content : null;
     }
-    if (inError || !isInlineOrigin(block, proto, spend)) stop();
+    if (inError || !isInlineOrigin(block, proto, spend, cache)) stop();
     images.set(key, true);
     if (!selfRow) imagePins.add(block);
   }
@@ -296,6 +335,11 @@ function checkReferences(body, rows, proto, spend, budget, msgByteCap, pinMode) 
     if (--nodes < 0 || depth > 48) stop();
     if (typeof value === "string") {
       if (row >= 0 && msgBytes < msgByteCap) msgBytes += utf8Bytes(value, msgByteCap - msgBytes);
+      if (row >= 0 && obj != null) {
+        let fields = chargedFields.get(obj);
+        if (!fields) chargedFields.set(obj, (fields = new Map()));
+        fields.set(key, value);
+      }
       scanMaybeJson(value, row, obj, key);
       return;
     }
@@ -317,7 +361,7 @@ function checkReferences(body, rows, proto, spend, budget, msgByteCap, pinMode) 
     }
   }
   walk(body, -1, 0, null, null, true);
-  return { pinnedRows, textSourceRows, imagePins, pinnedFields, protectedObjs, hasReference,
+  return { pinnedRows, textSourceRows, imagePins, pinnedFields, chargedFields, protectedObjs, hasReference,
     protected: wholeProtected, protectedThroughRow, cacheRows, msgBytes, pinMode,
     referenceFinalRow, referenceForward };
 }
@@ -362,11 +406,13 @@ function tailModelCutoff(rows, proto, spend) {
   return prevModel >= 0 ? prevModel : lastModel;
 }
 
-export function preparePrune(body, proto, raw, hostOpts) {
+export function preparePrune(body, proto, raw, hostOpts, cache) {
   if (!pruneEnabled(raw, proto)) return null;
   const rows = rowsOf(body, proto);
   if (!Array.isArray(rows)) stop();
-  const budget = { left: integer(raw.scanMax, 8 * 1024 * 1024, 0, MAX_BYTES) };
+  const scanMax = resolveBudgetOption(raw, "scanMax", DEFAULT_SCAN_MAX, MAX_SCAN_MAX);
+  const maxNodes = resolveBudgetOption(raw, "maxNodes", DEFAULT_MAX_NODES, MAX_NODES);
+  const budget = { left: scanMax };
   const spend = n => { if ((budget.left -= n) < 0) stop(); };
   const trigger = integer(raw.triggerBytes, 200000, 1024, MAX_BYTES);
   const target = Math.min(trigger, integer(raw.targetBytes, 100000, 0, MAX_BYTES));
@@ -386,7 +432,8 @@ export function preparePrune(body, proto, raw, hostOpts) {
   const tailTrigger = integer(rawWatermark, trigger, 1024, MAX_BYTES);
   // The message byte count saturates at the threshold, so a request already above it stops counting
   // its remaining strings. `bypass` never reads the count, so it does not pay for one at all.
-  const ref = checkReferences(body, rows, proto, spend, budget, tailMode === "bypass" ? 0 : tailTrigger, resolvePinMode(raw));
+  const ref = checkReferences(body, rows, proto, spend, budget, tailMode === "bypass" ? 0 : tailTrigger,
+    resolvePinMode(raw), maxNodes, cache);
   const finalRow = rows.length - 1;
   let protectedThroughRow = ref.protectedThroughRow;
   let tailBypassed = false;
@@ -401,8 +448,8 @@ export function preparePrune(body, proto, raw, hostOpts) {
     protectedThroughRow = mid;
     tailBypassed = mid < ref.protectedThroughRow;
   }
-  return { ...ref, protectedThroughRow, tailBypassed, rows, spend, budget, trigger, target,
-    batchBytes, min: integer(raw.minFieldBytes, 4096, 256, 1024 * 1024),
+  return { ...ref, protectedThroughRow, tailBypassed, rows, spend, budget, scanMax, maxNodes,
+    trigger, target, batchBytes, min: integer(raw.minFieldBytes, 4096, 256, 1024 * 1024),
     // Weak pin set for fold superseders (squeeze.snapshots.js): rows whose
     // snapshot target survives as a head cut + recall token rather than whole.
     // historyTrim may cut them (the cut is byte-identical to the slim
@@ -444,8 +491,15 @@ export function planPruneStrict(rows, proto, guard) {
   if (!guard) return [];
   // A protected request is never pruned, whichever caller reaches here (the middleware already
   // returns earlier; this keeps pruneHistory and any direct caller fail-closed too).
-  if (guard.protected) return [];
-  const { candidates: rawCandidates, totalBytes } = collectResults(rows, proto, guard.spend);
+  if (guard.protected) { clearPrepaidFields(guard); return []; }
+  let collected;
+  try {
+    collected = collectResults(rows, proto, guard.spend,
+      (obj, key, text) => isPrepaidField(guard, obj, key, text));
+  } finally {
+    clearPrepaidFields(guard);
+  }
+  const { candidates: rawCandidates, totalBytes } = collected;
   // Candidate order. The cache-aligned batch path (guard.batchBytes > 0) commits one fixed-size
   // watermark batch at a time and promises the settled pruned prefix stays byte-identical while
   // turns are appended (README, "Cache-aligned batch pruning"). That promise needs an ordering
@@ -477,7 +531,7 @@ export function planPruneStrict(rows, proto, guard) {
         if (!eligible(f, guard)) continue;
         const marker = markerFor(f, guard);
         if (marker === null) continue;
-        batch.push({ obj: f.obj, key: f.key, marker });
+        batch.push({ obj: f.obj, key: f.key, marker, row: f.row, text: f.obj[f.key] });
         saved += f.bytes - marker.length;
       }
       // No eligible candidate left: the watermark can no longer be held.
@@ -500,10 +554,33 @@ export function planPruneStrict(rows, proto, guard) {
     const marker = markerFor(f, guard);
     if (marker === null) continue;
     // Marker is printable ASCII with at most two JSON escapes. Original wire bytes >= raw bytes.
-    plan.push({ obj: f.obj, key: f.key, marker });
+    plan.push({ obj: f.obj, key: f.key, marker, row: f.row, text: f.obj[f.key] });
     remaining -= f.bytes - marker.length;
   }
   return plan;
+}
+
+// Candidate inventory for the joint historyTrim/cacheAlign planner. It keeps the exact same
+// success, size, reference, pin and protection gates as historyPrune, while leaving batch selection
+// to the caller so trim and prune savings can be committed in one age-ordered wire-byte batch.
+export function planPruneCandidatesStrict(rows, proto, guard) {
+  if (!guard || guard.protected) { clearPrepaidFields(guard); return []; }
+  let collected;
+  try {
+    collected = collectResults(rows, proto, guard.spend,
+      (obj, key, text) => isPrepaidField(guard, obj, key, text));
+  } finally {
+    clearPrepaidFields(guard);
+  }
+  if (collected.totalBytes < guard.trigger) return [];
+  const out = [];
+  for (const f of collected.candidates) {
+    guard.spend(1);
+    if (!eligible(f, guard)) continue;
+    const marker = markerFor(f, guard);
+    if (marker !== null) out.push({ obj: f.obj, key: f.key, marker, row: f.row, text: f.obj[f.key] });
+  }
+  return out;
 }
 
 export const planPrune = planPruneStrict;

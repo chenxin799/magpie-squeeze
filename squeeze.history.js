@@ -45,7 +45,10 @@
 //     maxToolLength: 2000,               // 256..1000000 之外或非数字回退 2000
 //     truncationMode: "head",            // 默认 "head"；"head-tail" 保留 65% 头 + 35% 尾
 //     foldBlankLines: false,             // 默认关；独立开关，见下
-//     protocols: ["anthropic", "chat", "responses", "gemini"] // 缺省时处理四种协议
+//     protocols: ["anthropic", "chat", "responses", "gemini"], // 缺省时处理四种协议
+//     cacheAlign: false,                 // 默认关（保持即时截断）；仅 true 启用批次对齐
+//     batchBytes: 100000                 // cacheAlign 开启时的批次阈值：正整数，上限 16MiB；
+//                                        // 缺失/无效值回退 100000，超过上限钳到上限
 //   }
 //
 // 原 history-trim 的 preserveSystemPrompt / preserveToolErrors 默认即为我们的固定行为。
@@ -57,8 +60,8 @@
 //   - 不碰有签名的条目/块（thought / thoughtSignature / signature 等）。
 //   - 不碰带显式缓存的请求：body 顶层、system/tools、消息或块（含 tool_result 内层）出现
 //     cache_control 时整体跳过——改写历史会改变已缓存前缀。
-//   - 不碰错误输出：Anthropic is_error===true 的 tool_result、Gemini response.error != null 的
-//     functionResponse 原样保留（无论截断模式）。
+//   - 不碰错误输出：Anthropic is_error===true 的 tool_result、Gemini 经共享
+//     geminiEnvelopeFailed() 判定为失败的 functionResponse 原样保留（无论截断模式）。
 //   - 空行折叠（foldBlankLines，opt-in）只折叠「历史纯文本消息」：system / developer 消息、工具
 //     结果（tool / function_call_output / functionResponse）、代码围栏（``` / ~~~）内的文本，以及
 //     本插件的 delta / 图片定位标记一律不碰。
@@ -73,6 +76,8 @@
 
 import { distillToolOutput } from "./squeeze.structured.js";
 import { recallTokenForField } from "./squeeze.recall.js";
+import { hasRewriteMarker } from "./squeeze.chunks.js";
+import { utf8Bytes, geminiEnvelopeFailed } from "./squeeze.text.js";
 
 const DEFAULT_MAX_TOOL_LENGTH = 2000;
 const MIN_MAX_TOOL_LENGTH = 256;
@@ -81,6 +86,22 @@ const TOOL_TRUNCATION_LOOKBACK = 80;
 const HEAD_RATIO = 0.65;
 const TRUNCATION_SUFFIX = "\n...[truncated]";
 const MAX_BLOCKS = 256;
+// Cache-aligned historyTrim (opt-in): accumulate actual JSON-wire savings in age order and commit
+// only complete batches; leave the trailing incomplete batch original. The default stays
+// immediate trimming (cacheAlign:false) so existing byte output is unchanged.
+const DEFAULT_ALIGN_BATCH_BYTES = 100000;
+const MAX_ALIGN_BATCH_BYTES = 16 * 1024 * 1024;
+const MAX_ALIGN_SCAN_CHARS = 16 * 1024 * 1024;
+// A field already carrying this plugin's truncation marker and a recall token is a finished stub:
+// cutting it again would lose the token (and could churn bytes on later passes).
+const OWN_STUB_TOKEN_RE = / \[recall: [A-Za-z0-9._\-/:]+#[0-9a-f]{16}\]$/;
+// Structured JSON distillation keeps the document valid JSON with inline completion markers for
+// omitted array items / deep objects. hasRewriteMarker deliberately stays unchanged (it also gates
+// unrelated safety decisions); these anchored, context-aware recognisers are local to cutText so a
+// finished structured JSON stub is idempotent with or without a recall token, without mistaking
+// arbitrary user prose/JSON that merely mentions a marker for a plugin stub.
+const STRUCTURED_JSON_ITEMS_RE = /^\.\.\.\[([1-9]\d*) more items omitted\]\.\.\.$/;
+const STRUCTURED_JSON_DEPTH_RE = /^\.\.\.\[object omitted at depth ([1-9]\d*)\]\.\.\.$/;
 // Rows/items named by a live in-request reference when historyPrune shares its preflight.
 const NO_KEEP = { has: () => false, isProtected: () => false };
 
@@ -119,6 +140,13 @@ function resolveMaxToolLength(value) {
   return n;
 }
 
+function resolveAlignBatchBytes(value) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+    return DEFAULT_ALIGN_BATCH_BYTES;
+  }
+  return Math.min(value, MAX_ALIGN_BATCH_BYTES);
+}
+
 // false / 缺省 -> null（关闭）；true -> 默认；对象 -> 检查协议范围并读取自定义选项。
 // Exported for the arrival-slimming stage (squeeze.slim.js), which defaults its
 // placeholder head to historyTrim's effective maxToolLength so a slimmed re-read
@@ -136,6 +164,10 @@ export function resolveOptions(raw, proto) {
     truncationMode: o.truncationMode === "head-tail" ? "head-tail"
       : o.truncationMode === "structured" ? "structured" : "head",
     foldBlankLines: o.foldBlankLines === true,
+    // Strict opt-in: only boolean true enables aligned batches; absent/false/typos keep the
+    // default immediate path byte-identical.
+    cacheAlign: o.cacheAlign === true,
+    batchBytes: resolveAlignBatchBytes(o.batchBytes),
   };
 }
 
@@ -222,10 +254,13 @@ function findTailCut(text, target) {
 // JSON.stringify 的字符串内容会对 " \ \n \r \t \b \f 记 2 字节、其余 0x00..0x1f 记 6 字节
 // （\u00XX）、未配对代理项记 6 字节（\udXXX）；其余按 UTF-8 码元宽度。累计超过 stop 提前返回 -1。
 const BYTE_SCAN_LIMIT = 1 << 20;
-function jsonStrBytes(s, stop) {
+function jsonStrBytes(s, stop, lowerBound = false) {
   let n = 0;
   const len = s.length;
   for (let i = 0; i < len; i++) {
+    // Each remaining code unit contributes at least 1 wire byte, so once n + remaining > stop
+    // the final count is guaranteed to exceed stop and the rest need not be scanned.
+    if (lowerBound && n + (len - i) > stop) return -1;
     const c = s.charCodeAt(i);
     if (c < 0x80) {
       if (c === 0x22 || c === 0x5c || c === 0x0a || c === 0x0d || c === 0x09 || c === 0x08 || c === 0x0c) n += 2;
@@ -251,7 +286,10 @@ function wireShorter(small, larger) {
   if (small.length > BYTE_SCAN_LIMIT) return false;
   const sb = jsonStrBytes(small, Infinity);
   if (sb < 0) return false;
-  return jsonStrBytes(larger, sb) < 0;
+  // Wire bytes are a lower bound of code-unit length for any string (1 byte per unit minimum),
+  // so a larger string already longer in code units than sb bytes cannot fit in sb bytes.
+  if (larger.length > sb) return true;
+  return jsonStrBytes(larger, sb, true) < 0;
 }
 
 // head 模式：结果（头 + ASCII 后缀）严格短于原文才采用。ASCII 后缀在 JSON 线上恒为
@@ -277,8 +315,69 @@ function cutTextHeadTail(text, maxLength) {
 
 // Exported for the arrival-slimming stage (squeeze.slim.js), which reuses the
 // head cut so a slimmed re-read is byte-identical to next-turn historyTrim.
+// Structured JSON stub evidence: the outer text must be valid JSON (optionally followed by one
+// exact recall token), and at least one completion marker must sit in a structural position the
+// distiller actually produces (the array omission marker at index 3 of a 5-element shrunk array or
+// index 1 of a 2-element depth-capped array; the object-depth marker as a string value). Anchored
+// regexes reject arbitrary user marker fragments.
+function hasStructuredJsonStubEvidence(root) {
+  let nodes = 65536;
+  let found = false;
+  const walk = (value, depth) => {
+    if (found || depth > 64 || --nodes < 0 || !value || typeof value !== "object") return;
+    if (Array.isArray(value)) {
+      // Normal array shrink (depth < 6): [first3, "...[N more items omitted]...", last1].
+      // Depth-capped array shrink (depth >= 6): [first, "...[N more items omitted]..."].
+      if ((depth < 6 && value.length === 5 && typeof value[3] === "string"
+          && STRUCTURED_JSON_ITEMS_RE.test(value[3]))
+        || (depth >= 6 && value.length === 2 && typeof value[1] === "string"
+          && STRUCTURED_JSON_ITEMS_RE.test(value[1]))) {
+        found = true;
+        return;
+      }
+      for (let i = 0; i < value.length; i++) {
+        const child = value[i];
+        if (typeof child === "string") {
+          if (depth >= 5 && STRUCTURED_JSON_DEPTH_RE.test(child)) { found = true; return; }
+        } else if (child && typeof child === "object") walk(child, depth + 1);
+        if (found) return;
+      }
+      return;
+    }
+    for (const key of Object.keys(value)) {
+      const child = value[key];
+      if (typeof child === "string") {
+        // The distiller returns a depth marker only from an object at depth >= 6, i.e. as a
+        // child value of a container at traversal depth >= 5.
+        if (depth >= 5 && STRUCTURED_JSON_DEPTH_RE.test(child)) { found = true; return; }
+      } else if (child && typeof child === "object") walk(child, depth + 1);
+      if (found) return;
+    }
+  };
+  walk(root, 0);
+  return found;
+}
+
+function isStructuredJsonStub(text) {
+  if (typeof text !== "string" || text.length < 16) return false;
+  if (!text.includes(" more items omitted]...") && !text.includes("object omitted at depth ")) return false;
+  let jsonText = text;
+  const tokenMatch = text.match(OWN_STUB_TOKEN_RE);
+  if (tokenMatch) jsonText = text.slice(0, -tokenMatch[0].length);
+  if (!jsonText || (jsonText[0] !== "{" && jsonText[0] !== "[")) return false;
+  let parsed;
+  try { parsed = JSON.parse(jsonText); } catch { return false; }
+  if (!parsed || typeof parsed !== "object") return false;
+  return hasStructuredJsonStubEvidence(parsed);
+}
+
 export function cutText(text, maxLength, mode, toolName, recall) {
   if (text.length <= maxLength) return text;
+  // Idempotency: a complete structured JSON stub is kept byte-identical with or without a recall
+  // token (recall:false must not re-cut/churn the JSON). Other own stubs still require the exact
+  // truncation marker plus a recall token.
+  if (isStructuredJsonStub(text)) return text;
+  if (OWN_STUB_TOKEN_RE.test(text) && hasRewriteMarker(text)) return text;
   let cut;
   if (mode === "head-tail") cut = cutTextHeadTail(text, maxLength);
   else if (mode === "structured") {
@@ -457,9 +556,13 @@ function cutStringField(container, key, opts, toolName, recallMap) {
 function cutAnthropicItem(item, opts, keep, toolName, recallMap) {
   if (!record(item) || item.role !== "user" || !Array.isArray(item.content)) return item;
   if (signed(item) || item.content.length > MAX_BLOCKS) return item;
+  if (keep && keep.isProtected(item)) return item;
   let changed = false;
   const content = item.content.map((block) => {
     if (!record(block) || block.type !== "tool_result" || signed(block)) return block;
+    // A guarded protected object owns the whole block: neither string nor array inner content may
+    // be rewritten just because the inner text part itself carries no protected metadata.
+    if (keep && keep.isProtected(block)) return block;
     if (block.is_error === true) return block; // 错误输出不碰
     const inner = block.content;
     if (typeof inner === "string") {
@@ -496,6 +599,8 @@ function cutChatItem(item, opts, keep, toolName, recallMap) {
 function cutResponsesItem(item, opts, keep, toolName, recallMap) {
   if (!record(item) || (item.type !== "function_call_output" && item.type !== "custom_tool_call_output")
     || signed(item)) return item;
+  // A guarded protected output item keeps its whole string or array output untouched.
+  if (keep && keep.isProtected(item)) return item;
   const output = item.output;
   if (typeof output === "string") {
     if (keep && keep.has(item, "output")) return item;
@@ -578,13 +683,16 @@ function cutGeminiItem(item, opts, keep, toolName, recallMap) {
   let changed = false;
   const parts = item.parts.map((part) => {
     if (!record(part) || signed(part)) return part;
+    // A guarded protected part keeps its whole functionResponse untouched.
+    if (keep && keep.isProtected(part)) return part;
     // 保留原键名（snake_case function_response 或 camelCase functionResponse），不强行改写键。
     const key = part.functionResponse != null ? "functionResponse"
       : part.function_response != null ? "function_response" : null;
     if (!key) return part;
     const fr = part[key];
     if (!record(fr) || !record(fr.response)) return part;
-    if (fr.response.error != null) return part; // 错误输出不碰
+    if (keep && keep.isProtected(fr)) return part;
+    if (geminiEnvelopeFailed(fr.response)) return part; // 错误输出不碰（与 squeeze.text.js 共用规则）
     const nextResp = cutGeminiFunctionResponse(fr.response, opts, toolName, keep, recallMap);
     if (!nextResp) return part;
     changed = true;
@@ -640,10 +748,13 @@ function humanTextKind(proto, item) {
 }
 
 // 对「纯文本消息」做空行折叠；返回原条目或新条目（新对象，块数/顺序不变）。
-function foldItem(proto, item) {
+// keep 与 cutItem 一样遵守 preflight：受保护的 item/block/part 或被字段钉住的文本字段保持原样。
+function foldItem(proto, item, keep) {
+  if (!record(item) || keep && keep.isProtected(item)) return item;
   const kind = humanTextKind(proto, item);
   if (!kind) return item;
   if (kind === "string") {
+    if (keep && keep.has(item, "content")) return item;
     const r = foldBlankLines(item.content);
     return r.changed ? { ...item, content: r.text } : item;
   }
@@ -651,6 +762,7 @@ function foldItem(proto, item) {
   let changed = false;
   const key = proto === "gemini" ? "parts" : "content";
   const list = item[key].map((block) => {
+    if (keep && (keep.isProtected(block) || keep.has(block, "text"))) return block;
     const r = foldBlankLines(block.text);
     if (!r.changed) return block;
     changed = true;
@@ -754,8 +866,133 @@ function withRows(body, proto, rows) {
   return next;
 }
 
+// Cache-aligned planning: build every candidate on copies (cutItem/foldItem are copy-on-write),
+// measure each candidate's actual JSON wire-byte saving (recall tokens included because cutItem
+// already attached them), then commit complete batches in old-to-new order. Any scan-budget,
+// serialization or shape failure aborts the whole step before a single row is published.
+const ALIGN_ABORT = {};
+// Local fail-closed conditions (scan cap, getter/shape failures) return null and commit nothing.
+// A shared-budget failure from preparePrune's guard is the whole-request PRUNE_PASS sentinel (see
+// squeeze.prune.js) and must propagate to the middleware catch so it restores the snapshot.
+const PRUNE_PASS_CODE = "PRUNE_PASS";
+function objectPath(root, target, spend) {
+  let left = 65536;
+  const walk = (value, path, depth) => {
+    if (value === target) return path;
+    if (!value || typeof value !== "object" || depth > 64 || --left < 0) return null;
+    const keys = Object.keys(value);
+    spend(1 + keys.length);
+    for (const key of keys) {
+      const found = walk(value[key], path.concat(Array.isArray(value) ? Number(key) : key), depth + 1);
+      if (found) return found;
+    }
+    return null;
+  };
+  return walk(root, [], 0);
+}
+
+function setAtPath(root, path, key, value) {
+  const copy = Array.isArray(root) ? root.slice() : { ...root };
+  if (path.length === 0) { copy[key] = value; return copy; }
+  const part = path[0];
+  copy[part] = setAtPath(root[part], path.slice(1), key, value);
+  return copy;
+}
+
+function applyPruneEntries(row, originalRow, entries, spend) {
+  let next = row;
+  for (const entry of entries) {
+    const path = objectPath(originalRow, entry.obj, spend);
+    if (!path) throw ALIGN_ABORT;
+    next = setAtPath(next, path, entry.key, entry.marker);
+  }
+  return next;
+}
+
+function planCacheAlignedTrim(proto, rows, start, opts, keep, names, guard, recallMap, reproRows, pruneEntries) {
+  let budgetLeft = MAX_ALIGN_SCAN_CHARS;
+  const spend = (n) => {
+    if (!Number.isFinite(n) || n < 0) throw ALIGN_ABORT;
+    if ((budgetLeft -= n) < 0) throw ALIGN_ABORT;
+    if (guard && typeof guard.spend === "function") guard.spend(n);
+  };
+  const candidates = [];
+  const pruneByRow = new Map();
+  const pruneList = Array.isArray(pruneEntries) ? pruneEntries
+    : pruneEntries && Array.isArray(pruneEntries.entries) ? pruneEntries.entries : [];
+  if (pruneList.length) {
+    for (const entry of pruneList) {
+      if (!Number.isSafeInteger(entry.row) || entry.row < 0 || entry.row >= start
+          || (reproRows && reproRows.has(entry.row))) continue;
+      let list = pruneByRow.get(entry.row);
+      if (!list) pruneByRow.set(entry.row, (list = []));
+      list.push(entry);
+    }
+  }
+  try {
+    for (let index = 0; index < start; index++) {
+      const item = rows[index];
+      if (guard && ((guard.pinnedRows && guard.pinnedRows.has(index))
+        || index <= guard.protectedThroughRow)) continue;
+      if (keep.isProtected(item)) continue;
+      const cutNext = cutItem(proto, item, opts, keep,
+        names ? names.get(index) : undefined, recallMap);
+      let candidate = cutNext;
+      let foldChanged = false;
+      if (opts.foldBlankLines) {
+        candidate = foldItem(proto, cutNext, keep);
+        foldChanged = candidate !== cutNext;
+      }
+      const rowPrunes = pruneByRow.get(index) || [];
+      if (rowPrunes.length) candidate = applyPruneEntries(candidate, item, rowPrunes, spend);
+      if (candidate === item) continue;
+      const oldJson = JSON.stringify(item);
+      const newJson = JSON.stringify(candidate);
+      if (typeof oldJson !== "string" || typeof newJson !== "string") return null;
+      spend(1 + oldJson.length + newJson.length);
+      const saving = utf8Bytes(oldJson) - utf8Bytes(newJson);
+      if (!(saving > 0)) continue;
+      // Arrival-slim force reproduction is only safe when foldItem did not add changes of its own;
+      // tool-result rows are never human-text fold targets, so foldBlankLines:true still works.
+      const force = !!(guard && guard.foldSupersederRows
+        && guard.foldSupersederRows.has(index))
+        || (!!(reproRows && reproRows.has(index)) && !foldChanged);
+      candidates.push({ index, candidate, saving, force, pruneCount: rowPrunes.length });
+    }
+  } catch (e) {
+    if (e && e.code === PRUNE_PASS_CODE) throw e; // shared guard budget: abort whole request
+    return null; // local scan cap, getter/shape failures: fail closed, commit nothing
+  }
+  // Fixed batches: accumulate from oldest to newest; only a batch that reaches batchBytes commits.
+  // Weak fold-superseder rows are an arrival-slim promise: force-reproduce their trim bytes instead
+  // of deferring them back to the original, and keep them out of the normal batch accumulator.
+  const committed = [];
+  let batch = [];
+  let accumulated = 0;
+  let appliedPrunes = 0;
+  for (const c of candidates) {
+    if (c.force) {
+      committed.push(c);
+      appliedPrunes += c.pruneCount;
+      continue;
+    }
+    batch.push(c);
+    accumulated += c.saving;
+    if (accumulated >= opts.batchBytes) {
+      for (const b of batch) { committed.push(b); appliedPrunes += b.pruneCount; }
+      batch = [];
+      accumulated = 0;
+    }
+  }
+  if (committed.length === 0) return null;
+  if (pruneEntries && typeof pruneEntries === "object" && !Array.isArray(pruneEntries)) {
+    pruneEntries.applied = appliedPrunes;
+  }
+  return committed;
+}
+
 // 入口。仅改写历史中（最后一条 model 条目之前）的工具结果文本字段；无改写返回 undefined。
-export function historyTrim(body, proto, rawOptions, guard, recallMap) {
+export function historyTrim(body, proto, rawOptions, guard, recallMap, reproRows, prunePlan) {
   // `guard` is present only when historyPrune is on: it names the rows a live in-request reference
   // still needs verbatim. Trim then leaves those rows alone; with prune off it is undefined and the
   // 0.3.1 trim behaviour is unchanged (all fields are protected only by the checks above).
@@ -774,12 +1011,19 @@ export function historyTrim(body, proto, rawOptions, guard, recallMap) {
   // The guard's field-level pins (a lossy marker fragment the preflight pinned verbatim) are
   // honoured per field; row-level pins were already applied above.
   const keep = keepFromGuard(guard);
+  if (opts.cacheAlign) {
+    const committed = planCacheAlignedTrim(proto, rows, start, opts, keep, names, guard, recallMap, reproRows, prunePlan);
+    if (!committed) return undefined;
+    const out = rows.slice();
+    for (const entry of committed) out[entry.index] = entry.candidate;
+    return withRows(body, proto, out);
+  }
   let changed = false;
   const out = rows.map((item, index) => {
     if (index >= start) return item; // 当前轮不碰
     if (guard && (guard.pinnedRows.has(index) || index <= guard.protectedThroughRow)) return item;
     let next = cutItem(proto, item, opts, keep, names ? names.get(index) : undefined, recallMap);
-    if (opts.foldBlankLines) next = foldItem(proto, next);
+    if (opts.foldBlankLines) next = foldItem(proto, next, keep);
     if (next !== item) changed = true;
     return next;
   });

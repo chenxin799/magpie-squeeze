@@ -26,7 +26,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
@@ -117,13 +117,130 @@ function storePaths() {
   };
 }
 
+const IS_WINDOWS = process.platform === "win32";
+
+function windowsSystemExe(name) {
+  const root = process.env.SystemRoot || process.env.windir || "C:\\Windows";
+  return path.join(root, "System32", name);
+}
+
+let cachedWindowsSid;
+
+// Current user's SID (locale-independent identity for ACL checks).
+function windowsUserSid() {
+  if (cachedWindowsSid !== undefined) return cachedWindowsSid;
+  try {
+    const r = spawnSync(windowsSystemExe("whoami.exe"), ["/user", "/fo", "csv", "/nh"], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    const m = r.status === 0 ? /"(S-\d+(?:-\d+)+)"/.exec(r.stdout || "") : null;
+    cachedWindowsSid = m ? m[1] : null;
+  } catch {
+    cachedWindowsSid = null;
+  }
+  return cachedWindowsSid;
+}
+
+// Read a directory's DACL as SDDL via `icacls /save` (SIDs, not localized account names) using a
+// unique temp file that is always removed. Returns null when the ACL cannot be read.
+function windowsDirSddl(dir) {
+  const tmp = path.join(
+    os.tmpdir(),
+    `.magpie-squeeze-acl-${process.pid}-${crypto.randomBytes(6).toString("hex")}`,
+  );
+  try {
+    const r = spawnSync(windowsSystemExe("icacls.exe"), [dir, "/save", tmp], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    if (r.status !== 0) return null;
+    const raw = fs.readFileSync(tmp, "utf16le");
+    for (const line of raw.split(/\r?\n/)) {
+      const s = line.trim();
+      if (/^[OGDS]:/.test(s)) return s;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      /* never created or already gone */
+    }
+  }
+}
+
+// A Windows store directory is private only when every allow ACE names the current user, SYSTEM,
+// or Administrators, and the current user is granted access. POSIX mode bits on Windows are
+// synthesized (a writable directory always shows 0666) and cannot express directory privacy.
+function windowsDirIsPrivate(dir, sid) {
+  const sddl = windowsDirSddl(dir);
+  if (!sddl) return false;
+  const dStart = sddl.indexOf("D:");
+  if (dStart < 0) return false;
+  let body = sddl.slice(dStart + 2);
+  const sStart = body.indexOf("S:");
+  if (sStart !== -1) body = body.slice(0, sStart);
+  const allowed = new Set([sid, "SY", "S-1-5-18", "BA", "S-1-5-32-544"]);
+  let sawUser = false;
+  let sawAllow = false;
+  const re = /\(([^()]*)\)/g;
+  let m;
+  while ((m = re.exec(body))) {
+    const parts = m[1].split(";");
+    if (parts.length < 6) return false;
+    const type = parts[0];
+    const trustee = parts[5];
+    // Deny/audit/mandatory-label ACEs do not grant access; only allow ACEs widen the boundary.
+    if (type !== "A" && type !== "OA" && type !== "XA") continue;
+    sawAllow = true;
+    if (!allowed.has(trustee)) return false;
+    if (trustee === sid) sawUser = true;
+  }
+  return sawAllow && sawUser;
+}
+
+// Replace the directory DACL with an exact protected one: current user + SYSTEM + Administrators.
+// /reset clears any explicit entries left by a prior loosening; /inheritance:r then removes
+// inherited entries so only the fixed grants remain.
+function windowsRestrictDir(dir, sid) {
+  const icacls = windowsSystemExe("icacls.exe");
+  const reset = spawnSync(icacls, [dir, "/reset"], { encoding: "utf8", windowsHide: true });
+  if (reset.status !== 0) return false;
+  const grant = spawnSync(
+    icacls,
+    [
+      dir,
+      "/inheritance:r",
+      "/grant:r",
+      `*${sid}:(OI)(CI)F`,
+      "*S-1-5-18:(OI)(CI)F",
+      "*S-1-5-32-544:(OI)(CI)F",
+    ],
+    { encoding: "utf8", windowsHide: true },
+  );
+  return grant.status === 0;
+}
+
 // Create `dir` (and ancestors) and make sure the leaf itself is a private, user-owned, real
 // directory. We only enforce ownership / 0700 on the leaf; ancestors (e.g. ~/.cache) are shared
-// by design and are not part of the record boundary.
+// by design and are not part of the record boundary. On Windows the equivalent private boundary
+// is a restrictive directory DACL (POSIX mode bits there are synthesized and always 0666).
 function ensurePrivateDir(dir) {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const st = fs.lstatSync(dir);
   if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`store path is not a directory: ${dir}`);
+  if (IS_WINDOWS) {
+    const sid = windowsUserSid();
+    if (!sid || !windowsDirIsPrivate(dir, sid)) {
+      if (!sid || !windowsRestrictDir(dir, sid) || !windowsDirIsPrivate(dir, sid)) {
+        throw new Error(`store directory is not private: ${dir}`);
+      }
+    }
+    return;
+  }
   if ((st.mode & 0o077) !== 0) {
     fs.chmodSync(dir, 0o700);
     const st2 = fs.lstatSync(dir);
@@ -136,6 +253,7 @@ function ensurePrivateDir(dir) {
 
 // True only when all three store directories already exist as private, user-owned real dirs.
 function verifyStoreBoundary(p) {
+  const sid = IS_WINDOWS ? windowsUserSid() : null;
   for (const d of [p.dir, p.metaDir, p.rawDir]) {
     let st;
     try {
@@ -144,6 +262,10 @@ function verifyStoreBoundary(p) {
       return { ok: false, missing: true };
     }
     if (st.isSymbolicLink() || !st.isDirectory()) return { ok: false };
+    if (IS_WINDOWS) {
+      if (!sid || !windowsDirIsPrivate(d, sid)) return { ok: false };
+      continue;
+    }
     if ((st.mode & 0o077) !== 0) return { ok: false };
     if (typeof process.getuid === "function" && st.uid !== process.getuid()) return { ok: false };
   }

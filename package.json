@@ -1,6 +1,6 @@
 {
   "name": "magpie-squeeze",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Compress repeated context and uploaded images at the magpie gateway.",
   "type": "module",
   "license": "MIT",
@@ -17,7 +17,20 @@
     "magpie-squeeze-output": "./squeeze.output.js",
     "magpie-squeeze-recall": "./squeeze.recall.cli.js"
   },
+  "scripts": {
+    "test": "node --test",
+    "replay": "node scripts/replay.mjs",
+    "bench": "node scripts/bench.mjs",
+    "bench:smoke": "node scripts/bench.mjs --smoke",
+    "image-quality": "node scripts/image-quality/run.mjs",
+    "check": "node --check index.mjs && node --check squeeze.middleware.js && node --check squeeze.hooks.js",
+    "pack:check": "npm pack --dry-run"
+  },
+  "engines": {
+    "node": ">=22"
+  },
   "files": [
+    "magpie-plugin.json",
     "squeeze.middleware.js",
     "squeeze.chunks.js",
     "squeeze.hooks.js",
@@ -34,6 +47,7 @@
     "squeeze.output.js",
     "icon.png",
     "README.md",
+    "scripts",
     "index.mjs",
     "squeeze.recall.js",
     "squeeze.recall.store.js",
@@ -51,7 +65,7 @@
     "compression"
   ],
   "dependencies": {
-    "sharp": "^0.33.5 || ^0.34.0"
+    "sharp": "^0.35.6"
   },
   "magpie": {
     "name": "Squeeze",
@@ -66,6 +80,9 @@
       "losslessScreenshots": true,
       "bppScreenshotMax": 0.5,
       "maxScreenshotPixels": 16000000,
+      "pngAdaptiveFiltering": true,
+      "pngAdaptiveMaxPixels": 2000000,
+      "pngAdaptiveMinRemainingMs": 1100,
       "alphaFlatten": false,
       "alphaBg": "#ffffff",
       "selfTimeoutMs": 2500,
@@ -79,6 +96,7 @@
       "historyImageKeepTurns": 0,
       "historyImagePlaceholder": "text",
       "scanMax": 8388608,
+      "historyWindowMessages": 1024,
       "debug": false,
       "toolDedupe": true,
       "toolDedupeMode": "content-chunks",
@@ -96,8 +114,8 @@
       "egressGate": false
     },
     "summary": {
-      "zh": "默认改写工具结果：本轮工具结果去重（content-chunks）与旧工具结果省略（historyPrune）默认开启，且默认会把重复图片替换为占位符；这通常会让下一轮提示前缀缓存更难复用（单次请求字节变少，但不保证计费更低）。旧的成功工具结果会被一行标记取代，模型将看不到其原文（有损）。少数保护性场景（显式 cache_control、签名/redacted thinking、加密字段等）只做当前消息内的安全重复图片省略。回退：toolDedupe:false / historyPrune:false。图像磁盘缓存在 Magpie 数据目录之外的 $XDG_CACHE_HOME/magpie-squeeze/img-v3（未设置时为 ~/.cache/magpie-squeeze/img-v3），卸载插件后仍保留，可手动清理。",
-      "en": "By default this rewrites tool output: this turn's tool-result dedupe (content-chunks) and old tool-result pruning (historyPrune) are on, and duplicate images are replaced with placeholders; that usually makes the next turn's prompt-prefix cache harder to reuse (fewer bytes per request, not a guaranteed lower bill). Old successful tool results are replaced by a one-line marker, so the model no longer sees their original text (lossy). A few protected requests (explicit cache_control, signed/redacted thinking, encrypted fields) get only safe same-message duplicate-image omission. Roll back with toolDedupe:false / historyPrune:false. The image disk cache lives outside Magpie's data directory at $XDG_CACHE_HOME/magpie-squeeze/img-v3 (~/.cache/magpie-squeeze/img-v3 when unset) and is kept after uninstalling; remove it manually."
+      "zh": "默认改写工具结果：本轮工具结果去重（content-chunks）与旧工具结果省略（historyPrune）默认开启，且默认会把重复图片替换为占位符；这通常会让下一轮提示前缀缓存更难复用（单次请求字节变少，但不保证计费更低）。旧的成功工具结果会被一行标记取代，模型将看不到其原文（有损）。少数保护性场景（显式 cache_control、签名/redacted thinking、加密字段等）只做当前消息内的安全重复图片省略。回退：toolDedupe:false / historyPrune:false。普通 PNG 会在剩余时间足够时使用自适应无损滤镜，截图仍使用稳定的无损配方；图像磁盘缓存在 Magpie 数据目录之外的 $XDG_CACHE_HOME/magpie-squeeze/img-v4（未设置时为 ~/.cache/magpie-squeeze/img-v4），成功编码图片会缓存到 4 MiB，卸载插件后仍保留，可手动清理。",
+      "en": "By default this rewrites tool output: this turn's tool-result dedupe (content-chunks) and old tool-result pruning (historyPrune) are on, and duplicate images are replaced by placeholders; that usually makes the next turn's prompt-prefix cache harder to reuse (fewer bytes per request, not a guaranteed lower bill). Old successful tool results are replaced by a one-line marker, so the model no longer sees their original text (lossy). A few protected requests (explicit cache_control, signed/redacted thinking, encrypted fields) get only safe same-message duplicate-image omission. Roll back with toolDedupe:false / historyPrune:false. Regular PNGs use adaptive lossless filtering when enough request time remains; screenshots keep the stable lossless recipe. The image disk cache lives outside Magpie's data directory at $XDG_CACHE_HOME/magpie-squeeze/img-v4 (~/.cache/magpie-squeeze/img-v4 when unset), caches successful encodes up to 4 MiB, and is kept after uninstalling; remove it manually."
     }
   },
   "main": "./index.mjs"

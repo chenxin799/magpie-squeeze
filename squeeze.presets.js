@@ -7,7 +7,7 @@
 // they are. That fail-safe matters: a misspelled preset must never silently change what the
 // gateway sends.
 //
-// The tuned defaults (no preset) are the configuration measured at 67.70% saved on the
+// The tuned defaults (no preset) are the configuration measured at 82.18% saved on the
 // plugin's own 8-turn fixture (`scripts/replay.mjs`, `test/fixtures/sanitized-session.json`):
 // historyTrim on, loose pinning, recall on, arrival slimming on. They trade some fidelity
 // and next-turn prompt-prefix cache reuse for the largest byte saving.
@@ -17,7 +17,7 @@
 //   - `historyTrim: false` — the lossy history rewrite is off. This is the single biggest
 //     fidelity and cache win: a history field is never head-cut to 2000 chars, so the prefix
 //     the provider cached keeps matching. Measured on the same fixture: 47.94% saved with
-//     historyTrim off (loose pinning) versus 67.70% tuned.
+//     historyTrim off (loose pinning) versus 82.18% tuned.
 //   - `historyPrune: { pinMode: "strict" }` — history pruning stays on (cache-aligned
 //     batches keep a settled pruned prefix byte-identical across appended turns), but the
 //     preflight pins conservatively, as in 0.4.3: any unparseable reserved-keyword fragment

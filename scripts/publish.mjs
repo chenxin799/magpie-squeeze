@@ -11,7 +11,13 @@ const url = `https://registry.npmjs.org/${name}/${version}`;
 let exists = false;
 try {
   const res = await fetch(url, { headers: { "user-agent": "magpie-squeeze-ci" } });
-  exists = res.status === 200;
+  if (res.status === 200) exists = true;
+  else if (res.status === 404) exists = false;
+  else {
+    const body = await res.text().catch(() => "");
+    const detail = body.replace(/\s+/g, " ").slice(0, 240);
+    throw new Error("npm registry returned HTTP " + res.status + (detail ? ": " + detail : ""));
+  }
 } catch (err) {
   console.error(`Could not query npm for ${name}@${version}: ${err}`);
   process.exit(1); // do not publish blindly if we cannot check

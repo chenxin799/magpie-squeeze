@@ -8,10 +8,17 @@ const statusKeys = new Set(["exit_code", "exitCode", "returncode", "return_code"
 const unsupported = () => { throw new Error("unsupported historyPrune payload"); };
 
 // Count UTF-8 as it would appear in the text (before JSON quoting), including unpaired surrogates.
-function bytes(text, spend) {
-  spend(1 + text.length);
-  let n = 0;
-  for (let i = 0; i < text.length; i++) {
+function bytes(text, spend, prepaid = false) {
+  const len = text.length;
+  if (!prepaid) spend(1 + len);
+  // Pure ASCII (no code unit >= 0x80) is one UTF-8 byte per code unit; skip the branchy
+  // surrogate/multibyte loop. Anything else resumes the original counting at the first
+  // non-ASCII unit, where all preceding ASCII units contributed 1 byte each.
+  let i = 0;
+  while (i < len && text.charCodeAt(i) < 128) i++;
+  if (i === len) return len;
+  let n = i;
+  for (; i < len; i++) {
     const c = text.charCodeAt(i);
     if (c < 128) n++;
     else if (c < 2048) n += 2;
@@ -125,7 +132,7 @@ const geminiRowKeys = ["role", "parts"];
 const geminiCallKeys = ["name", "args", "id"];
 const geminiPartKeys = ["functionCall", "function_call", "functionResponse", "function_response"];
 
-export function collectResults(rows, proto, spend) {
+export function collectResults(rows, proto, spend, prepaidPredicate) {
   const groups = [];
   const calls = new Map(), outputs = new Map();
   let group = null, lastModel = -1, lastResponseCall = -2, totalBytes = 0, totalChars = 0, row;
@@ -197,9 +204,11 @@ export function collectResults(rows, proto, spend) {
   }
   function field(r, obj, key) {
     if (typeof obj[key] !== "string") unsupported();
-    const n = bytes(obj[key], spend);
+    const text = obj[key];
+    const prepaid = prepaidPredicate ? !!prepaidPredicate(obj, key, text) : false;
+    const n = bytes(text, spend, prepaid);
     totalBytes += n;
-    totalChars += obj[key].length; // same fields, UTF-16 chars — see totalBytes above
+    totalChars += text.length; // same fields, UTF-16 chars — see totalBytes above
     r.fields.push({ obj, key, bytes: n });
   }
   function content(r, obj, key) {

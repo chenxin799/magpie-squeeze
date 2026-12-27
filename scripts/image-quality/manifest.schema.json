@@ -1,0 +1,284 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "magpie-squeeze-image-quality-manifest/1",
+  "title": "magpie-squeeze image quality manifest",
+  "description": "Development-only offline manifest for scripts/image-quality/run.mjs. The runner performs its own strict validation; this schema documents the accepted shape. Sample files must live inside the manifest directory (relative paths, symlinks cannot escape), and every file is verified against bytes, sha256, format and any width/height/hasAlpha metadata before evaluation.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "name",
+    "samples"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional JSON Schema reference; not part of the runner config."
+    },
+    "schema": {
+      "const": "magpie-squeeze-image-quality-manifest/1"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "pattern": "\\S",
+      "description": "Non-blank experiment name (must contain at least one non-whitespace character)."
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 2000
+    },
+    "notes": {
+      "type": "string",
+      "maxLength": 2000
+    },
+    "seed": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295,
+      "description": "Recorded experiment seed; --seed overrides it for a run. make-fixtures.mjs uses its seed to synthesise samples."
+    },
+    "thresholds": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "gateSavingsPct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 99,
+          "default": 5,
+          "description": "Production 5% raw-byte gate threshold; retained as configurable and hashed so threshold changes are explicit."
+        },
+        "minWireSavingsPct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "default": 2,
+          "description": "Minimum aggregate wire savings vs the applicable production baseline required on every split present and overall for an exploratory candidate to pass."
+        }
+      }
+    },
+    "tune": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"
+      },
+      "description": "Optional list of sample ids assigned to the tune split. Each id must be a declared sample and must agree with a sample's split/tune/holdout fields when both are present."
+    },
+    "holdout": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"
+      },
+      "description": "Optional list of sample ids assigned to the holdout split. Holdout savings are reported and evaluated separately from tune; holdout samples are never used for tuning."
+    },
+    "candidates": {
+      "type": "array",
+      "description": "Exploratory candidates added on top of the four fixed production baseline candidates (jpeg-q82, webp-pass, png-screenshot-filter-none, pngKeep-default). Absent or empty means baseline-only smoke evaluation.",
+      "items": {
+        "oneOf": [
+          {
+            "type": "string",
+            "enum": [
+              "jpeg-q78",
+              "webp-q80-optin",
+              "png-palette-optin"
+            ],
+            "description": "Built-in exploratory preset. The webp-* and png-palette-* recipes are opt-in and marked optIn=true."
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "recipe"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+              },
+              "recipe": {
+                "type": "string",
+                "enum": [
+                  "jpeg",
+                  "webp-pass",
+                  "png-screenshot",
+                  "png-keep",
+                  "webp",
+                  "png-palette"
+                ],
+                "description": "Recipe registry. webp and png-palette are non-production recipes and require optIn:true."
+              },
+              "params": {
+                "type": "object",
+                "description": "Recipe-specific parameter overrides; unknown keys, wrong types and out-of-range values are rejected.",
+                "additionalProperties": {
+                  "oneOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "boolean"
+                    }
+                  ]
+                }
+              },
+              "when": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Shallow-merged over the recipe's default selector.",
+                "properties": {
+                  "format": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "jpeg",
+                        "png",
+                        "webp"
+                      ]
+                    }
+                  },
+                  "screenshotEligible": {
+                    "type": "boolean"
+                  },
+                  "hasAlpha": {
+                    "type": "boolean"
+                  }
+                }
+              },
+              "optIn": {
+                "type": "boolean",
+                "default": false,
+                "description": "Must be explicitly true when recipe is webp or png-palette."
+              },
+              "label": {
+                "type": "string",
+                "maxLength": 200
+              },
+              "notes": {
+                "type": "string",
+                "maxLength": 500
+              }
+            }
+          }
+        ]
+      }
+    },
+    "samples": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 10000,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "file",
+          "bytes",
+          "sha256",
+          "format"
+        ],
+        "anyOf": [
+          {
+            "required": [
+              "split"
+            ]
+          },
+          {
+            "required": [
+              "tune"
+            ]
+          },
+          {
+            "required": [
+              "holdout"
+            ]
+          }
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"
+          },
+          "file": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
+            "description": "Relative path under the manifest directory. Absolute paths, drive paths, UNC/device paths, traversal outside the manifest directory and symlink escapes are rejected."
+          },
+          "mime": {
+            "type": "string",
+            "enum": [
+              "image/jpeg",
+              "image/png",
+              "image/webp"
+            ]
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{64}$"
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "jpeg",
+              "png",
+              "webp"
+            ]
+          },
+          "width": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "hasAlpha": {
+            "type": "boolean"
+          },
+          "split": {
+            "type": "string",
+            "enum": [
+              "tune",
+              "holdout"
+            ]
+          },
+          "tune": {
+            "type": "boolean",
+            "description": "Alternative to split; exactly one of tune/holdout may be true when either is present."
+          },
+          "holdout": {
+            "type": "boolean",
+            "description": "Alternative to split; exactly one of tune/holdout may be true when either is present."
+          },
+          "tags": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+              "type": "string",
+              "maxLength": 60
+            }
+          },
+          "notes": {
+            "type": "string",
+            "maxLength": 500
+          }
+        }
+      }
+    }
+  }
+}
